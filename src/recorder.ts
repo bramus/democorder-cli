@@ -1,0 +1,1560 @@
+/**
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type { ChildProcess } from "node:child_process";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import sharp from "sharp";
+import {
+  assertValidRecordingConfig,
+  canonicalizeAction,
+  convertSourceUrl,
+  DEFAULT_DPR,
+  DEFAULT_FPS,
+  DEFAULT_HEIGHT,
+  DEFAULT_WIDTH,
+  EASINGS,
+  normalizePointerType,
+  parseCoordinate,
+  parseKeySpec,
+  parseModifiers,
+  parsePercent,
+  parseScrollTarget,
+  stripUnsafeKeys,
+  validateChromeFlags,
+  type DragStep,
+  type EasingName,
+  type PointerType,
+  type RecordingConfig,
+  type Waypoint,
+} from "demorecorder-lib";
+import { buildPageBootstrapScript, type InitialCursorState } from "./bootstrap.js";
+import { createCdpSession, launchChrome, sleep, type CdpSession } from "./cdp.js";
+import {
+  encodeMediaOutputs,
+  formatBytes,
+  makeEven,
+  type Av1Encoder,
+} from "./encode.js";
+
+const INTERP_STEP_MS = 16;
+
+interface ResolvedRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+  x: number;
+  y: number;
+}
+
+interface ResolvedPoint {
+  x: number;
+  y: number;
+  rect: ResolvedRect | null;
+}
+
+async function animateOver(
+  durationMs: number,
+  onTick: (t: number) => Promise<void>
+): Promise<void> {
+  const dur = Math.max(INTERP_STEP_MS, Number(durationMs) || INTERP_STEP_MS);
+  const start = performance.now();
+  while (true) {
+    const elapsed = performance.now() - start;
+    const t = Math.min(1, elapsed / dur);
+    await onTick(t);
+    if (t >= 1) break;
+    const targetNext = Math.min(dur, elapsed + INTERP_STEP_MS);
+    const wait = targetNext - (performance.now() - start);
+    if (wait > 1) {
+      await sleep(wait);
+    }
+  }
+}
+
+function sampleCircleDragPoint(
+  startX: number,
+  startY: number,
+  step: DragStep,
+  t: number
+): { x: number; y: number } {
+  const rx = Number(step.radiusX ?? step.radius ?? 90);
+  const ry = Number(step.radiusY ?? step.radius ?? 80);
+  const loops = Number(step.loops ?? 1);
+  const startAngle = (Number(step.startAngle ?? 0) * Math.PI) / 180;
+  const dir = step.clockwise === false ? -1 : 1;
+  const jitterAmp = Number(step.jitter ?? 0);
+
+  const angle = startAngle + dir * t * loops * Math.PI * 2;
+  const cx = startX - rx * Math.cos(startAngle);
+  const cy = startY - ry * Math.sin(startAngle);
+
+  let x = cx + rx * Math.cos(angle);
+  let y = cy + ry * Math.sin(angle);
+
+  if (jitterAmp > 0) {
+    const freqX = Number(step.jitterFreqX ?? step.jitterFreq ?? 6);
+    const freqY = Number(
+      step.jitterFreqY ?? (step.jitterFreq ? Number(step.jitterFreq) + 2 : 8)
+    );
+    const env = Math.sin(t * Math.PI);
+    x += Math.sin(t * Math.PI * freqX) * jitterAmp * env;
+    y += Math.cos(t * Math.PI * freqY) * jitterAmp * env;
+  }
+
+  return { x, y };
+}
+
+function sampleWaypointDragPoint(
+  startX: number,
+  startY: number,
+  waypoints: Waypoint[],
+  t: number
+): { x: number; y: number } {
+  const pts: Array<{ x: number; y: number }> = [{ x: startX, y: startY }];
+  for (const wp of waypoints) {
+    if (Array.isArray(wp)) {
+      pts.push({ x: startX + Number(wp[0] || 0), y: startY + Number(wp[1] || 0) });
+    } else if (wp && typeof wp === "object") {
+      pts.push({
+        x: startX + Number(wp.dx ?? wp.deltaX ?? 0),
+        y: startY + Number(wp.dy ?? wp.deltaY ?? 0),
+      });
+    }
+  }
+  if (pts.length < 2) return pts[0];
+  const scaled = t * (pts.length - 1);
+  const idx = Math.min(pts.length - 2, Math.floor(scaled));
+  const localT = scaled - idx;
+  const p0 = pts[idx];
+  const p1 = pts[idx + 1];
+  return {
+    x: p0.x + (p1.x - p0.x) * localT,
+    y: p0.y + (p1.y - p0.y) * localT,
+  };
+}
+
+export interface RecordJob {
+  jsonPath: string;
+  mp4Path: string;
+  av1Path: string;
+  posterPath: string;
+  label: string;
+}
+
+export interface RecordRuntimeOptions {
+  chromeBin: string;
+  ffmpegBin: string;
+  av1Encoder: Av1Encoder;
+  encodeAv1: boolean;
+  generatePoster: boolean;
+  keepFrames: boolean;
+  urlOverride?: string;
+  baseUrl?: string;
+}
+
+export function resolveTargetUrl(
+  configUrl: string | undefined,
+  urlOverride?: string,
+  baseUrl?: string
+): { url: string; note?: string } {
+  const chosen = (urlOverride ?? configUrl ?? "").trim();
+  if (!chosen) {
+    throw new Error(
+      'No target URL specified. Add a "url" field to your recording.json or pass --url <url>.'
+    );
+  }
+
+  if (chosen.startsWith("/") || chosen.startsWith("./")) {
+    if (!baseUrl) {
+      throw new Error(
+        `Recording uses relative URL "${chosen}". Provide --base-url <http://127.0.0.1:PORT> or store a full http(s):// URL in recording.json.`
+      );
+    }
+    const base = convertSourceUrl(baseUrl);
+    const joined = new URL(chosen, base.url).toString();
+    return { url: joined };
+  }
+
+  const converted = convertSourceUrl(chosen);
+  return { url: converted.url, note: converted.converted ? converted.note : undefined };
+}
+
+export async function loadRecordingJsonFile(
+  jsonPath: string,
+  options: { urlOverride?: string; baseUrl?: string } = {}
+): Promise<{ config: RecordingConfig; resolvedUrl: string; urlNote?: string }> {
+  const rawText = await fsp.readFile(jsonPath, "utf8");
+  const parsed: unknown = JSON.parse(rawText);
+  const sanitized = stripUnsafeKeys(parsed);
+
+  assertValidRecordingConfig(sanitized, {
+    label: path.basename(jsonPath),
+    requireUrl: !options.urlOverride,
+    allowRelativeUrl: Boolean(options.baseUrl),
+  });
+
+  const { url: resolvedUrl, note: urlNote } = resolveTargetUrl(
+    sanitized.url,
+    options.urlOverride,
+    options.baseUrl
+  );
+
+  return { config: sanitized, resolvedUrl, urlNote };
+}
+
+export async function recordJob(
+  job: RecordJob,
+  options: RecordRuntimeOptions
+): Promise<void> {
+  const { config, resolvedUrl, urlNote } = await loadRecordingJsonFile(job.jsonPath, {
+    urlOverride: options.urlOverride,
+    baseUrl: options.baseUrl,
+  });
+
+  const fps =
+    typeof config.fps === "number" && Number.isFinite(config.fps) && config.fps > 0
+      ? Math.round(config.fps)
+      : DEFAULT_FPS;
+  const viewportWidth = makeEven(
+    Number.isFinite(config.viewport?.width) ? config.viewport!.width : DEFAULT_WIDTH
+  );
+  const viewportHeight = makeEven(
+    Number.isFinite(config.viewport?.height) ? config.viewport!.height : DEFAULT_HEIGHT
+  );
+  const dpr =
+    typeof config.dpr === "number" && Number.isFinite(config.dpr) && config.dpr > 0
+      ? config.dpr
+      : DEFAULT_DPR;
+  const outputWidth = makeEven(Math.round(viewportWidth * dpr));
+  const outputHeight = makeEven(Math.round(viewportHeight * dpr));
+  const colorScheme = config.colorScheme === "dark" ? "dark" : "light";
+  const reducedMotion =
+    config.reducedMotion === "reduce" ? "reduce" : "no-preference";
+  const showKeysDefault = Boolean(config.showKeys);
+
+  const cursorCfg =
+    typeof config.cursor === "object" && config.cursor !== null
+      ? config.cursor
+      : { enabled: config.cursor !== false };
+  const cursorEnabled = cursorCfg.enabled !== false;
+  const clickEffectDefault = config.clickEffect !== false;
+  const initialCursor: InitialCursorState = {
+    x:
+      typeof cursorCfg.startX === "number" && Number.isFinite(cursorCfg.startX)
+        ? cursorCfg.startX
+        : Math.round(viewportWidth * 0.72),
+    y:
+      typeof cursorCfg.startY === "number" && Number.isFinite(cursorCfg.startY)
+        ? cursorCfg.startY
+        : Math.round(viewportHeight * 0.78),
+    visible: Boolean(cursorCfg.visible),
+    type: normalizePointerType(cursorCfg.type ?? "default"),
+    pressed: false,
+  };
+
+  const hideSelectors = Array.isArray(config.hide)
+    ? config.hide.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    : [];
+  const extraFlags = validateChromeFlags(config.chromeFlags);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "demo-recorder-"));
+  const profileDir = path.join(tmpDir, "chrome-profile");
+  await fsp.mkdir(profileDir, { recursive: true });
+
+  console.log(
+    `\n▶ Recording ${job.label} (${viewportWidth}×${viewportHeight} @ ${fps}fps, DPR ${dpr})`
+  );
+  console.log(`  URL: ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""}`);
+
+  let chrome: ChildProcess | null = null;
+  let cdp: CdpSession | null = null;
+
+  try {
+    const launchFlags = [...extraFlags];
+    if (!launchFlags.some((f) => f.startsWith("--force-color-profile="))) {
+      launchFlags.push("--force-color-profile=srgb");
+    }
+    if (!launchFlags.some((f) => f.startsWith("--force-device-scale-factor="))) {
+      launchFlags.push(`--force-device-scale-factor=${dpr}`);
+    }
+    if (!launchFlags.some((f) => f.startsWith("--window-size="))) {
+      launchFlags.push(`--window-size=${viewportWidth},${viewportHeight}`);
+    }
+
+    const launched = await launchChrome(options.chromeBin, profileDir, launchFlags);
+    chrome = launched.chrome;
+    cdp = await createCdpSession(launched.pageWsUrl);
+    const { send, on, once } = cdp;
+
+    on("Page.javascriptDialogOpening", () => {
+      void send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
+    });
+
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Emulation.setEmulatedMedia", {
+      features: [
+        { name: "prefers-color-scheme", value: colorScheme },
+        { name: "prefers-reduced-motion", value: reducedMotion },
+      ],
+    });
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: viewportWidth,
+      height: viewportHeight,
+      deviceScaleFactor: dpr,
+      mobile: false,
+    });
+
+    const scrollbarTarget =
+      typeof config.scrollbar === "string" && config.scrollbar.trim()
+        ? config.scrollbar.trim()
+        : Boolean(config.scrollbar);
+
+    const bootstrapScript = buildPageBootstrapScript({
+      cursorEnabled,
+      initialCursor,
+      hideSelectors,
+      interceptAlert: Boolean(config.interceptAlert),
+      alertOrigin: config.alertOrigin || new URL(resolvedUrl).hostname || "demo",
+      scrollbarTarget,
+    });
+
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: bootstrapScript,
+    });
+
+    const loadPromise = once("Page.loadEventFired", 30000);
+    await send("Page.navigate", { url: resolvedUrl });
+    await loadPromise;
+
+    const evalVal = async <T = unknown>(
+      expression: string,
+      awaitPromise = false
+    ): Promise<T> => {
+      const res = await send<{
+        result?: { value?: T };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>("Runtime.evaluate", {
+        expression,
+        returnByValue: true,
+        awaitPromise,
+      });
+      if (res.exceptionDetails) {
+        const desc =
+          res.exceptionDetails.exception?.description ||
+          res.exceptionDetails.text ||
+          "Evaluation error";
+        throw new Error(desc);
+      }
+      return res.result?.value as T;
+    };
+
+    await evalVal(
+      `window.__recordHelpers.waitReady(${JSON.stringify(config.waitFor ?? null)})`,
+      true
+    );
+    await sleep(
+      typeof config.waitBeforeStart === "number" && Number.isFinite(config.waitBeforeStart)
+        ? config.waitBeforeStart
+        : 300
+    );
+
+    if (typeof config.beforeStartEval === "string" && config.beforeStartEval.trim()) {
+      await evalVal(config.beforeStartEval, true);
+      await evalVal(
+        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        true
+      ).catch(() => {});
+    }
+
+    const screencastFormat = config.screencastFormat === "png" ? "png" : "jpeg";
+    const screencastQuality =
+      typeof config.screencastQuality === "number" && Number.isFinite(config.screencastQuality)
+        ? Math.max(50, Math.min(100, Math.round(config.screencastQuality)))
+        : 98;
+
+    let recordingActive = false;
+    let tStartPerf = 0;
+    let tStartMeta: number | null = null;
+    let latestIncomingFrame: Buffer | null = null;
+    const rawFrames: Array<{ t: number; buf: Buffer }> = [];
+
+    on("Page.screencastFrame", (params) => {
+      void send("Page.screencastFrameAck", {
+        sessionId: params.sessionId,
+      }).catch(() => {});
+      const buf = Buffer.from(String(params.data), "base64");
+      const metadata = params.metadata as { timestamp?: number } | undefined;
+      const metaTs =
+        typeof metadata?.timestamp === "number" && Number.isFinite(metadata.timestamp)
+          ? metadata.timestamp
+          : null;
+      latestIncomingFrame = buf;
+      if (recordingActive) {
+        const wallT = Math.max(0, (performance.now() - tStartPerf) / 1000);
+        let t = wallT;
+        if (metaTs !== null) {
+          if (tStartMeta === null) {
+            tStartMeta = metaTs - wallT;
+          }
+          t = Math.max(0, metaTs - tStartMeta);
+        }
+        if (rawFrames.length > 0 && t < rawFrames[rawFrames.length - 1].t) {
+          t = rawFrames[rawFrames.length - 1].t;
+        }
+        rawFrames.push({ t, buf });
+      }
+    });
+
+    await send("Page.startScreencast", {
+      format: screencastFormat,
+      ...(screencastFormat === "jpeg" ? { quality: screencastQuality } : {}),
+      maxWidth: outputWidth,
+      maxHeight: outputHeight,
+      everyNthFrame: 1,
+    });
+
+    await evalVal("window.__recordHelpers.nudgeRepaint()").catch(() => {});
+    for (let i = 0; i < 40 && !latestIncomingFrame; i++) {
+      await sleep(20);
+    }
+
+    let firstFrameBuf: Buffer | null = latestIncomingFrame;
+    if (!firstFrameBuf) {
+      const shot = await send<{ data: string }>("Page.captureScreenshot", {
+        format: screencastFormat,
+        ...(screencastFormat === "jpeg" ? { quality: screencastQuality } : {}),
+      });
+      let captured: Buffer = Buffer.from(shot.data, "base64");
+      if (dpr !== 1) {
+        const meta = await sharp(captured).metadata();
+        if (meta.width !== outputWidth || meta.height !== outputHeight) {
+          const pipeline = sharp(captured).resize(outputWidth, outputHeight, {
+            kernel: sharp.kernel.lanczos3,
+          });
+          captured =
+            screencastFormat === "jpeg"
+              ? await pipeline.jpeg({ quality: screencastQuality }).toBuffer()
+              : await pipeline.png().toBuffer();
+        }
+      }
+      firstFrameBuf = captured;
+    }
+
+    const initialFrameBuf: Buffer = firstFrameBuf;
+    tStartPerf = performance.now();
+    rawFrames.push({ t: 0, buf: initialFrameBuf });
+    recordingActive = true;
+    await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
+
+    const cursorMirror: InitialCursorState = { ...initialCursor };
+    let explicitPosterBuf: Buffer | null = null;
+
+    const syncCursorToPage = async () => {
+      await evalVal(
+        `window.__recordHelpers && (window.__recordHelpers.syncOverlay(${JSON.stringify(cursorMirror)}), window.__recordHelpers.startHeartbeat())`
+      ).catch(() => {});
+    };
+
+    const promoteOverlay = async () => {
+      await evalVal(
+        "window.__recordHelpers && window.__recordHelpers.promoteOverlay()"
+      ).catch(() => {});
+    };
+
+    const resolveStepPoint = async (step: {
+      action: string;
+      selector?: string;
+      frame?: string;
+      pseudo?: string;
+      anchor?: string;
+      offsetX?: number;
+      offsetY?: number;
+      scrollIntoView?: boolean;
+      x?: number | string;
+      y?: number | string;
+    }): Promise<ResolvedPoint> => {
+      if (typeof step.selector === "string" && step.selector.trim()) {
+        const rect = await evalVal<ResolvedRect | null>(
+          `window.__recordHelpers.getRect(${JSON.stringify(step.selector)}, ${JSON.stringify({
+            frame: step.frame ?? null,
+            pseudo: step.pseudo ?? null,
+            anchor: step.anchor ?? "center",
+            offsetX: step.offsetX ?? 0,
+            offsetY: step.offsetY ?? 0,
+            scrollIntoView: step.scrollIntoView !== false,
+          })})`
+        );
+        if (!rect) {
+          throw new Error(
+            `Could not find target element "${step.selector}"${step.frame ? ` in frame "${step.frame}"` : ""}.`
+          );
+        }
+        return { x: rect.x, y: rect.y, rect };
+      }
+
+      if (step.x !== undefined && step.y !== undefined) {
+        const x = parseCoordinate(step.x, viewportWidth);
+        const y = parseCoordinate(step.y, viewportHeight);
+        return { x, y, rect: null };
+      }
+
+      throw new Error(
+        `Step action "${step.action}" requires either "selector" or both "x" and "y".`
+      );
+    };
+
+    const setPointerState = async (type: PointerType | string, visible?: boolean) => {
+      const normalized = normalizePointerType(type);
+      cursorMirror.type = normalized;
+      if (typeof visible === "boolean") {
+        cursorMirror.visible = visible;
+      }
+      if (cursorEnabled) {
+        await evalVal(
+          `window.__recordHelpers.setPointerType(${JSON.stringify(normalized)}, ${
+            typeof visible === "boolean" ? JSON.stringify(visible) : "undefined"
+          })`
+        );
+      }
+    };
+
+    const moveCursorTo = async (
+      targetX: number,
+      targetY: number,
+      durationMs = 320,
+      easingName: EasingName = "easeInOutCubic",
+      dispatchMove = true
+    ) => {
+      const easingFn = EASINGS[easingName] ?? EASINGS.easeInOutCubic;
+      const startX = cursorMirror.x;
+      const startY = cursorMirror.y;
+      const dist = Math.hypot(targetX - startX, targetY - startY);
+
+      if (dist < 1 && cursorMirror.visible) {
+        cursorMirror.x = targetX;
+        cursorMirror.y = targetY;
+        if (cursorEnabled) {
+          await evalVal(`window.__recordHelpers.setCursor(${targetX}, ${targetY}, true)`);
+        }
+        return;
+      }
+
+      if (durationMs <= 0) {
+        cursorMirror.x = targetX;
+        cursorMirror.y = targetY;
+        cursorMirror.visible = cursorMirror.type !== "none";
+        if (dispatchMove) {
+          await send("Input.dispatchMouseEvent", {
+            type: "mouseMoved",
+            x: targetX,
+            y: targetY,
+          });
+        }
+        if (cursorEnabled) {
+          await evalVal(`window.__recordHelpers.setCursor(${targetX}, ${targetY}, true)`);
+        }
+        return;
+      }
+
+      await animateOver(durationMs, async (rawT) => {
+        const t = easingFn(rawT);
+        const x = startX + (targetX - startX) * t;
+        const y = startY + (targetY - startY) * t;
+        cursorMirror.x = x;
+        cursorMirror.y = y;
+        cursorMirror.visible = cursorMirror.type !== "none";
+        if (dispatchMove) {
+          await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+        }
+        if (cursorEnabled) {
+          await evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`);
+        }
+      });
+    };
+
+    const playClickRing = async (
+      x: number,
+      y: number,
+      durationMs = 260,
+      enabled = clickEffectDefault
+    ) => {
+      if (!cursorEnabled || !enabled) {
+        await sleep(durationMs);
+        return;
+      }
+      await animateOver(durationMs, async (t) => {
+        await evalVal(
+          `window.__recordHelpers.setClickRing(${x}, ${y}, ${t.toFixed(3)})`
+        );
+      });
+      await evalVal(`window.__recordHelpers.setClickRing(${x}, ${y}, 1)`);
+    };
+
+    const dispatchKeyPress = async (
+      keySpec: ReturnType<typeof parseKeySpec>,
+      showHud = false,
+      hudLabels: string[] | null = null
+    ) => {
+      if (showHud) {
+        await evalVal(
+          `window.__recordHelpers.setKeyHud(${JSON.stringify(hudLabels || keySpec.keycapLabels)})`
+        );
+      }
+
+      await send("Input.dispatchKeyEvent", {
+        type: keySpec.text ? "keyDown" : "rawKeyDown",
+        key: keySpec.key,
+        code: keySpec.code || undefined,
+        windowsVirtualKeyCode: keySpec.keyCode,
+        nativeVirtualKeyCode: keySpec.keyCode,
+        text: keySpec.text,
+        unmodifiedText: keySpec.text,
+        modifiers: keySpec.modifiers,
+      });
+
+      await send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: keySpec.key,
+        code: keySpec.code || undefined,
+        windowsVirtualKeyCode: keySpec.keyCode,
+        nativeVirtualKeyCode: keySpec.keyCode,
+        modifiers: keySpec.modifiers,
+      });
+    };
+
+    const defaultScroller = config.scroller ?? null;
+    const defaultAxis = config.axis ?? "auto";
+
+    for (const rawStep of config.steps) {
+      const action = canonicalizeAction(rawStep.action);
+
+      if (action === "wait") {
+        const s = rawStep as { duration?: number };
+        await sleep(Math.max(16, Number(s.duration ?? 500)));
+      } else if (action === "poster") {
+        explicitPosterBuf = latestIncomingFrame || initialFrameBuf;
+      } else if (action === "setPointer") {
+        const s = rawStep as { type?: PointerType; visible?: boolean; duration?: number };
+        await setPointerState(
+          s.type ?? cursorMirror.type,
+          s.visible !== undefined ? Boolean(s.visible) : undefined
+        );
+        if (s.duration && s.duration > 0) {
+          await sleep(s.duration);
+        }
+      } else if (action === "moveTo") {
+        const s = rawStep as Extract<typeof rawStep, { action: "moveTo" | "move" | "hover" }>;
+        if (s.pointer) {
+          await setPointerState(s.pointer, true);
+        }
+        const pt = await resolveStepPoint(s);
+        await moveCursorTo(
+          pt.x,
+          pt.y,
+          s.duration ?? 350,
+          s.easing ?? "easeInOutCubic"
+        );
+        if (s.holdDuration && s.holdDuration > 0) {
+          await sleep(s.holdDuration);
+        }
+      } else if (action === "click") {
+        const s = rawStep as Extract<typeof rawStep, { action: "click" }>;
+        const pt = await resolveStepPoint(s);
+        const prevPointer = cursorMirror.type;
+        if (s.pointer) {
+          await setPointerState(s.pointer, true);
+        }
+        await moveCursorTo(
+          pt.x,
+          pt.y,
+          s.moveDuration ?? 300,
+          s.easing ?? "easeInOutCubic"
+        );
+        if (s.holdBeforePress && s.holdBeforePress > 0) {
+          await sleep(s.holdBeforePress);
+        }
+
+        const { mask: modMask } = parseModifiers(s.modifiers);
+        const button = s.button ?? "left";
+        const clickCount = s.clickCount ?? 1;
+
+        cursorMirror.pressed = true;
+        if (cursorEnabled) {
+          await evalVal("window.__recordHelpers.setCursorPressed(true)");
+        }
+
+        const navPromise = s.waitForNavigation
+          ? once("Page.loadEventFired", 12000).catch(() => null)
+          : null;
+
+        await send("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: pt.x,
+          y: pt.y,
+          button,
+          buttons: 1,
+          clickCount,
+          modifiers: modMask,
+        });
+
+        await sleep(s.pressDuration ?? 80);
+
+        await send("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: pt.x,
+          y: pt.y,
+          button,
+          buttons: 0,
+          clickCount,
+          modifiers: modMask,
+        });
+
+        cursorMirror.pressed = false;
+
+        if (s.waitForNavigation) {
+          const navStart = performance.now();
+          await navPromise;
+          await evalVal(
+            "window.__recordHelpers && window.__recordHelpers.waitReady(null)",
+            true
+          ).catch(() => {});
+          await syncCursorToPage();
+          const remaining = (s.duration ?? 900) - (performance.now() - navStart);
+          if (remaining > 0) await sleep(remaining);
+        } else {
+          if (cursorEnabled) {
+            await evalVal("window.__recordHelpers.setCursorPressed(false)");
+          }
+          const settleMs = s.duration ?? 240;
+          const ringEnabled =
+            s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
+          const ringMs = Math.min(260, settleMs);
+          await playClickRing(pt.x, pt.y, ringMs, ringEnabled);
+          if (settleMs > ringMs) {
+            await sleep(settleMs - ringMs);
+          }
+        }
+
+        if (s.pointer && s.restorePointer !== false) {
+          await setPointerState(prevPointer);
+        }
+      } else if (action === "drag") {
+        const s = rawStep as DragStep;
+        const startPt = await resolveStepPoint(s);
+        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+        const pattern = s.pattern ?? null;
+        const hasWaypoints = Array.isArray(s.waypoints) && s.waypoints.length > 0;
+
+        let endX = startPt.x;
+        let endY = startPt.y;
+
+        if (!pattern && !hasWaypoints) {
+          if (typeof s.track === "string" && s.track.trim()) {
+            const trackRect = await evalVal<ResolvedRect | null>(
+              `window.__recordHelpers.getRect(${JSON.stringify(s.track)}, ${JSON.stringify({
+                frame: s.frame ?? null,
+              })})`
+            );
+            if (!trackRect) {
+              throw new Error(`Could not find track element "${s.track}" for drag.`);
+            }
+            const targetProgress = parsePercent(s.to);
+            const axis =
+              s.axis ?? (trackRect.width > trackRect.height ? "horizontal" : "vertical");
+            const handleW = startPt.rect?.width ?? 0;
+            const handleH = startPt.rect?.height ?? 0;
+            if (axis === "horizontal" || axis === "inline") {
+              endX =
+                trackRect.left +
+                handleW / 2 +
+                targetProgress * Math.max(0, trackRect.width - handleW);
+            } else {
+              endY =
+                trackRect.top +
+                handleH / 2 +
+                targetProgress * Math.max(0, trackRect.height - handleH);
+            }
+          } else if (typeof s.toSelector === "string" && s.toSelector.trim()) {
+            const endPt = await resolveStepPoint({
+              action: "drag",
+              selector: s.toSelector,
+              frame: s.toFrame ?? s.frame,
+              anchor: s.toAnchor ?? "center",
+              offsetX: s.toOffsetX ?? 0,
+              offsetY: s.toOffsetY ?? 0,
+            });
+            endX = endPt.x;
+            endY = endPt.y;
+          } else if (s.toX !== undefined || s.toY !== undefined) {
+            endX =
+              s.toX !== undefined ? parseCoordinate(s.toX, viewportWidth) : startPt.x;
+            endY =
+              s.toY !== undefined ? parseCoordinate(s.toY, viewportHeight) : startPt.y;
+          } else {
+            endX = startPt.x + (Number(s.deltaX) || 0);
+            endY = startPt.y + (Number(s.deltaY) || 0);
+          }
+        }
+
+        const prevPointer = cursorMirror.type;
+        const hoverPointer = s.hoverPointer ?? (cursorEnabled ? "grab" : prevPointer);
+        const dragPointer = s.dragPointer ?? (cursorEnabled ? "grabbing" : prevPointer);
+        const endPointer = s.endPointer ?? prevPointer;
+
+        if (hoverPointer !== false) {
+          await setPointerState(hoverPointer, true);
+        }
+        await moveCursorTo(startPt.x, startPt.y, s.moveDuration ?? 320);
+        if (s.holdBeforePress && s.holdBeforePress > 0) {
+          await sleep(s.holdBeforePress);
+        }
+
+        const useTouch = s.input === "touch";
+        const keepSnap = Boolean(s.keepSnap);
+        let snapHandle: number | null = null;
+        if (!keepSnap) {
+          snapHandle = await evalVal<number | null>(
+            `window.__recordHelpers.suspendScrollSnap(${JSON.stringify(s.selector ?? null)}, ${JSON.stringify(s.frame ?? null)}, ${startPt.x}, ${startPt.y})`
+          ).catch(() => null);
+        }
+
+        if (useTouch) {
+          await send("Emulation.setTouchEmulationEnabled", {
+            enabled: true,
+            maxTouchPoints: 5,
+          });
+        }
+
+        cursorMirror.pressed = true;
+        if (dragPointer !== false) {
+          await setPointerState(dragPointer, true);
+        }
+        if (cursorEnabled) {
+          await evalVal("window.__recordHelpers.setCursorPressed(true)");
+        }
+
+        let lastX = startPt.x;
+        let lastY = startPt.y;
+
+        try {
+          if (useTouch) {
+            await send("Input.dispatchTouchEvent", {
+              type: "touchStart",
+              touchPoints: [
+                { x: Math.round(startPt.x), y: Math.round(startPt.y), id: 1 },
+              ],
+            });
+          } else {
+            await send("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: startPt.x,
+              y: startPt.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1,
+            });
+          }
+          await sleep(60);
+
+          await animateOver(s.duration ?? 1000, async (rawT) => {
+            const t = easingFn(rawT);
+            let x: number;
+            let y: number;
+            if (pattern === "circle") {
+              const pt = sampleCircleDragPoint(startPt.x, startPt.y, s, t);
+              x = pt.x;
+              y = pt.y;
+            } else if (hasWaypoints && s.waypoints) {
+              const pt = sampleWaypointDragPoint(startPt.x, startPt.y, s.waypoints, t);
+              x = pt.x;
+              y = pt.y;
+            } else {
+              x = startPt.x + (endX - startPt.x) * t;
+              y = startPt.y + (endY - startPt.y) * t;
+            }
+            lastX = x;
+            lastY = y;
+            cursorMirror.x = x;
+            cursorMirror.y = y;
+
+            if (useTouch) {
+              await send("Input.dispatchTouchEvent", {
+                type: "touchMove",
+                touchPoints: [{ x: Math.round(x), y: Math.round(y), id: 1 }],
+              });
+            } else {
+              await send("Input.dispatchMouseEvent", {
+                type: "mouseMoved",
+                x,
+                y,
+                button: "left",
+                buttons: 1,
+              });
+            }
+            if (cursorEnabled) {
+              await evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`);
+            }
+          });
+        } finally {
+          if (useTouch) {
+            await send("Input.dispatchTouchEvent", {
+              type: "touchEnd",
+              touchPoints: [],
+            }).catch(() => {});
+            await send("Emulation.setTouchEmulationEnabled", {
+              enabled: false,
+            }).catch(() => {});
+          } else {
+            await send("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: lastX,
+              y: lastY,
+              button: "left",
+              buttons: 0,
+              clickCount: 1,
+            }).catch(() => {});
+          }
+          if (snapHandle !== null) {
+            await evalVal(
+              `window.__recordHelpers.restoreScrollSnap(${snapHandle})`
+            ).catch(() => {});
+          }
+        }
+
+        cursorMirror.pressed = false;
+        if (cursorEnabled) {
+          await evalVal("window.__recordHelpers.setCursorPressed(false)");
+        }
+        if (endPointer !== false) {
+          await setPointerState(endPointer);
+        }
+        await sleep(s.releaseDuration ?? 160);
+      } else if (action === "focus") {
+        const s = rawStep as Extract<typeof rawStep, { action: "focus" }>;
+        if (typeof s.selector !== "string" || !s.selector.trim()) {
+          throw new Error('Step action "focus" requires a "selector".');
+        }
+        const pt = await resolveStepPoint(s);
+        if (s.moveTo !== false && cursorEnabled) {
+          const prevPointer = cursorMirror.type;
+          if (s.pointer) await setPointerState(s.pointer, true);
+          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+          if (s.pointer && s.restorePointer) await setPointerState(prevPointer);
+        }
+        const ok = await evalVal<boolean>(
+          `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+        );
+        if (!ok) throw new Error(`Could not focus "${s.selector}".`);
+        await sleep(s.duration ?? 220);
+      } else if (action === "blur") {
+        const s = rawStep as Extract<typeof rawStep, { action: "blur" }>;
+        await evalVal("window.__recordHelpers.blurActive()");
+        await sleep(s.duration ?? 180);
+      } else if (action === "type") {
+        const s = rawStep as Extract<typeof rawStep, { action: "type" }>;
+        if (typeof s.text !== "string") {
+          throw new Error('Step action "type" requires a string "text".');
+        }
+        const prevPointer = cursorMirror.type;
+        if (typeof s.selector === "string" && s.selector.trim()) {
+          const pt = await resolveStepPoint(s);
+          if (cursorEnabled) {
+            await setPointerState(s.pointer ?? "text", true);
+            await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+          }
+          if (s.click !== false) {
+            await send("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pt.x,
+              y: pt.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1,
+            });
+            await send("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt.x,
+              y: pt.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1,
+            });
+          }
+          await evalVal(
+            `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+          );
+          if (s.clear) {
+            await evalVal(
+              `window.__recordHelpers.clearInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+            );
+          }
+          await sleep(60);
+        }
+
+        const charDelay =
+          typeof s.charDelay === "number" && Number.isFinite(s.charDelay)
+            ? s.charDelay
+            : 65;
+
+        for (const ch of s.text) {
+          if (ch === "\n") {
+            const enterSpec = parseKeySpec("Enter");
+            await dispatchKeyPress(enterSpec, false);
+          } else if (
+            ch.length === 1 &&
+            ch.charCodeAt(0) >= 32 &&
+            ch.charCodeAt(0) <= 126
+          ) {
+            const isLetter = /^[a-zA-Z]$/.test(ch);
+            const isDigit = /^[0-9]$/.test(ch);
+            const upper = ch.toUpperCase();
+            const code = isLetter
+              ? `Key${upper}`
+              : isDigit
+                ? `Digit${ch}`
+                : ch === " "
+                  ? "Space"
+                  : undefined;
+            const keyCode = ch === " " ? 32 : upper.charCodeAt(0);
+            await send("Input.dispatchKeyEvent", {
+              type: "keyDown",
+              key: ch,
+              code,
+              windowsVirtualKeyCode: keyCode,
+              nativeVirtualKeyCode: keyCode,
+              text: ch,
+              unmodifiedText: ch,
+            });
+            await send("Input.dispatchKeyEvent", {
+              type: "keyUp",
+              key: ch,
+              code,
+              windowsVirtualKeyCode: keyCode,
+              nativeVirtualKeyCode: keyCode,
+            });
+          } else {
+            await send("Input.insertText", { text: ch });
+          }
+          await sleep(charDelay);
+        }
+
+        if (cursorEnabled && s.restorePointer !== false) {
+          await setPointerState(prevPointer);
+        }
+        await sleep(s.duration ?? 250);
+      } else if (action === "changeInput") {
+        const s = rawStep as Extract<
+          typeof rawStep,
+          { action: "changeInput" | "setValue" }
+        >;
+        if (typeof s.selector !== "string" || !s.selector.trim()) {
+          throw new Error(`Step action "${action}" requires a "selector".`);
+        }
+        const pt = await resolveStepPoint(s);
+        const info = await evalVal<{
+          tagName: string;
+          type: string | null;
+          value: string | null;
+          min: number | null;
+          max: number | null;
+          step: number | null;
+        } | null>(
+          `window.__recordHelpers.getElementInfo(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+        );
+        if (!info) {
+          throw new Error(`Could not find input "${s.selector}".`);
+        }
+
+        const isRange = info.tagName === "INPUT" && info.type === "range";
+        const isAnimatedNumber =
+          s.animate !== false &&
+          isRange &&
+          typeof s.value === "number" &&
+          Number.isFinite(s.value);
+
+        if (isAnimatedNumber && pt.rect) {
+          const min = info.min !== null && Number.isFinite(info.min) ? info.min : 0;
+          const max = info.max !== null && Number.isFinite(info.max) ? info.max : 100;
+          const stepInc =
+            info.step !== null && Number.isFinite(info.step) && info.step > 0
+              ? info.step
+              : 1;
+          const startVal = Number.parseFloat(info.value ?? String(min));
+          const targetVal = s.value as number;
+          const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+
+          const trackLeft = pt.rect.left + 10;
+          const trackWidth = Math.max(1, pt.rect.width - 20);
+          const valueToX = (v: number) =>
+            trackLeft + ((v - min) / Math.max(1e-6, max - min)) * trackWidth;
+
+          const prevPointer = cursorMirror.type;
+          await setPointerState(s.hoverPointer ?? "grab", true);
+          await moveCursorTo(valueToX(startVal), pt.rect.cy, s.moveDuration ?? 280);
+          await setPointerState(s.dragPointer ?? "grabbing", true);
+          cursorMirror.pressed = true;
+          if (cursorEnabled) {
+            await evalVal("window.__recordHelpers.setCursorPressed(true)");
+          }
+
+          await animateOver(s.duration ?? 900, async (rawT) => {
+            const t = easingFn(rawT);
+            const rawVal = startVal + (targetVal - startVal) * t;
+            const quantized = min + Math.round((rawVal - min) / stepInc) * stepInc;
+            const clamped = Math.max(min, Math.min(max, Number(quantized.toFixed(4))));
+            const cx = valueToX(clamped);
+            cursorMirror.x = cx;
+            cursorMirror.y = pt.rect!.cy;
+            await evalVal(
+              `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(clamped)}, false)`
+            );
+            if (cursorEnabled) {
+              await evalVal(
+                `window.__recordHelpers.setCursor(${cx}, ${pt.rect!.cy}, true)`
+              );
+            }
+          });
+
+          await evalVal(
+            `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(targetVal)}, true)`
+          );
+          cursorMirror.pressed = false;
+          if (cursorEnabled) {
+            await evalVal("window.__recordHelpers.setCursorPressed(false)");
+          }
+          await setPointerState(s.endPointer ?? prevPointer);
+          await sleep(120);
+        } else {
+          if (cursorEnabled && s.moveTo !== false) {
+            await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+            cursorMirror.pressed = true;
+            await evalVal("window.__recordHelpers.setCursorPressed(true)");
+            await sleep(70);
+          }
+          const ok = await evalVal<boolean>(
+            `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(s.value)}, true)`
+          );
+          if (!ok) throw new Error(`Could not set value on "${s.selector}".`);
+          if (cursorEnabled && s.moveTo !== false) {
+            cursorMirror.pressed = false;
+            await evalVal("window.__recordHelpers.setCursorPressed(false)");
+          }
+          await sleep(s.duration ?? 300);
+          if (s.blur) {
+            await evalVal("window.__recordHelpers.blurActive()");
+          }
+        }
+      } else if (action === "select") {
+        const s = rawStep as Extract<
+          typeof rawStep,
+          { action: "select" | "changeSelect" }
+        >;
+        if (typeof s.selector !== "string" || !s.selector.trim()) {
+          throw new Error(`Step action "${action}" requires a "selector".`);
+        }
+        const pt = await resolveStepPoint(s);
+        const selMeta = await evalVal<{
+          isBaseSelect: boolean;
+          multiple: boolean;
+          size: number;
+        } | null>(
+          `window.__recordHelpers.getSelectMeta(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+        );
+        const prevPointer = cursorMirror.type;
+
+        if (cursorEnabled) {
+          await setPointerState(s.pointer ?? "pointer", true);
+          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 280);
+        }
+
+        const useInteractivePicker =
+          Boolean(selMeta?.isBaseSelect) &&
+          !selMeta?.multiple &&
+          !((selMeta?.size ?? 0) > 1) &&
+          !Array.isArray(s.values) &&
+          s.interactive !== false;
+
+        let pickedVisually = false;
+        if (useInteractivePicker) {
+          cursorMirror.pressed = true;
+          if (cursorEnabled) await evalVal("window.__recordHelpers.setCursorPressed(true)");
+          await send("Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            x: pt.x,
+            y: pt.y,
+            button: "left",
+            buttons: 1,
+            clickCount: 1,
+          });
+          await sleep(60);
+          await send("Input.dispatchMouseEvent", {
+            type: "mouseReleased",
+            x: pt.x,
+            y: pt.y,
+            button: "left",
+            buttons: 0,
+            clickCount: 1,
+          });
+          cursorMirror.pressed = false;
+          if (cursorEnabled) await evalVal("window.__recordHelpers.setCursorPressed(false)");
+          await sleep(90);
+          await promoteOverlay();
+          await sleep(s.openDuration ?? 240);
+
+          const optRect = await evalVal<ResolvedRect | null>(
+            `window.__recordHelpers.getOptionRect(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify({
+              value: s.value,
+              index: s.index,
+            })})`
+          );
+
+          if (optRect) {
+            await moveCursorTo(optRect.x, optRect.y, s.optionMoveDuration ?? 320);
+            await sleep(s.optionHoverDuration ?? 180);
+
+            cursorMirror.pressed = true;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(true)");
+            }
+            await send("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: optRect.x,
+              y: optRect.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1,
+            });
+            await sleep(60);
+            await send("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: optRect.x,
+              y: optRect.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1,
+            });
+            cursorMirror.pressed = false;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(false)");
+              const ringEnabled =
+                s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
+              await playClickRing(optRect.x, optRect.y, 200, ringEnabled);
+            }
+            pickedVisually = true;
+          } else {
+            await dispatchKeyPress(parseKeySpec("Escape"), false);
+          }
+        }
+
+        if (!pickedVisually) {
+          if (cursorEnabled) {
+            cursorMirror.pressed = true;
+            await evalVal("window.__recordHelpers.setCursorPressed(true)");
+            await sleep(80);
+          }
+          const ok = await evalVal<boolean>(
+            `window.__recordHelpers.selectOption(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify({
+              value: s.value,
+              index: s.index,
+              values: s.values,
+            })})`
+          );
+          if (!ok) {
+            throw new Error(`Could not change <select> "${s.selector}".`);
+          }
+          if (cursorEnabled) {
+            cursorMirror.pressed = false;
+            await evalVal("window.__recordHelpers.setCursorPressed(false)");
+            const ringEnabled =
+              s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
+            await playClickRing(pt.x, pt.y, 200, ringEnabled);
+          }
+        }
+
+        if (cursorEnabled) {
+          await setPointerState(prevPointer);
+        }
+        await sleep(s.duration ?? 350);
+      } else if (action === "key") {
+        const s = rawStep as Extract<
+          typeof rawStep,
+          { action: "key" | "keystroke" | "pressKey" }
+        >;
+        const keySpec = parseKeySpec(s.key, s.modifiers);
+        const displayLabels = s.label ? [String(s.label)] : keySpec.keycapLabels;
+        const showHud = s.showKey !== undefined ? Boolean(s.showKey) : showKeysDefault;
+        const repeat = Math.max(1, Number.isInteger(s.repeat) ? s.repeat! : 1);
+        const repeatDelay = s.repeatDelay ?? s.duration ?? 360;
+
+        for (let r = 0; r < repeat; r++) {
+          await dispatchKeyPress(keySpec, showHud, displayLabels);
+          const holdMs = r < repeat - 1 ? repeatDelay : (s.duration ?? 360);
+          if (showHud) {
+            const hudVisibleMs = Math.max(140, Math.round(holdMs * 0.78));
+            await sleep(hudVisibleMs);
+            await evalVal("window.__recordHelpers.setKeyHud(null)");
+            if (holdMs > hudVisibleMs) {
+              await sleep(holdMs - hudVisibleMs);
+            }
+          } else {
+            await sleep(holdMs);
+          }
+        }
+      } else if (action === "scroll") {
+        const s = rawStep as Extract<typeof rawStep, { action: "scroll" }>;
+        const target = s.target ?? defaultScroller;
+        const frame = s.frame ?? null;
+        const axis = s.axis ?? defaultAxis;
+        const keepSnap = Boolean(s.keepSnap);
+        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+
+        const state = await evalVal<{
+          currentPos: number;
+          maxRange: number;
+        } | null>(
+          `window.__recordHelpers.getScrollState(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)})`
+        );
+        if (!state) {
+          throw new Error(`Could not find scroll container "${target || "auto"}".`);
+        }
+
+        const startPos = state.currentPos;
+        let endPos = startPos;
+        if (s.by !== undefined) {
+          endPos = Math.max(0, Math.min(state.maxRange, startPos + Number(s.by)));
+        } else if (s.to !== undefined) {
+          endPos = parseScrollTarget(s.to, state.maxRange);
+        } else {
+          throw new Error('Step action "scroll" requires "to" or "by".');
+        }
+
+        let snapHandle: number | null = null;
+        if (!keepSnap) {
+          snapHandle = await evalVal<number | null>(
+            `window.__recordHelpers.suspendScrollSnap(${JSON.stringify(target)}, ${JSON.stringify(frame)}, null, null)`
+          ).catch(() => null);
+        }
+
+        try {
+          await animateOver(s.duration ?? 1200, async (rawT) => {
+            const pos = startPos + (endPos - startPos) * easingFn(rawT);
+            await evalVal(
+              `window.__recordHelpers.setScrollPosition(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${pos})`
+            );
+          });
+        } finally {
+          if (snapHandle !== null) {
+            await evalVal(
+              `window.__recordHelpers.restoreScrollSnap(${snapHandle})`
+            ).catch(() => {});
+          }
+        }
+        if (s.releaseDuration && s.releaseDuration > 0) {
+          await sleep(s.releaseDuration);
+        }
+      } else if (action === "wheel") {
+        const s = rawStep as Extract<typeof rawStep, { action: "wheel" }>;
+        const pt =
+          s.selector || (s.x !== undefined && s.y !== undefined)
+            ? await resolveStepPoint(s)
+            : {
+                x: Math.round(viewportWidth / 2),
+                y: Math.round(viewportHeight / 2),
+                rect: null,
+              };
+
+        if (s.pointer) {
+          await setPointerState(s.pointer, true);
+        }
+        if (s.moveTo !== false) {
+          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 240);
+        }
+
+        const totalDx = Number(s.deltaX) || 0;
+        const totalDy = Number(s.deltaY) || 0;
+        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+        let prevT = 0;
+
+        await animateOver(s.duration ?? 800, async (rawT) => {
+          const curT = easingFn(rawT);
+          const stepDx = (curT - prevT) * totalDx;
+          const stepDy = (curT - prevT) * totalDy;
+          prevT = curT;
+
+          await send("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: pt.x,
+            y: pt.y,
+            deltaX: stepDx,
+            deltaY: stepDy,
+          });
+        });
+      } else if (action === "resize") {
+        const s = rawStep as Extract<typeof rawStep, { action: "resize" }>;
+        if (typeof s.selector !== "string" || !s.selector.trim()) {
+          throw new Error('Step action "resize" requires a "selector".');
+        }
+        const startPt = await resolveStepPoint({
+          action: "resize",
+          selector: s.selector,
+          frame: s.frame,
+          anchor: "bottom-right",
+          offsetX: -6,
+          offsetY: -6,
+        });
+        const startW = startPt.rect!.width;
+        const startH = startPt.rect!.height;
+        const targetW = s.width !== undefined ? Number(s.width) : startW;
+        const targetH = s.height !== undefined ? Number(s.height) : null;
+        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+
+        const prevPointer = cursorMirror.type;
+        if (cursorEnabled) {
+          await setPointerState("ew-resize", true);
+          await moveCursorTo(startPt.x, startPt.y, s.moveDuration ?? 280);
+          cursorMirror.pressed = true;
+          await evalVal("window.__recordHelpers.setCursorPressed(true)");
+        }
+
+        await animateOver(s.duration ?? 900, async (rawT) => {
+          const t = easingFn(rawT);
+          const curW = startW + (targetW - startW) * t;
+          const curH = targetH !== null ? startH + (targetH - startH) * t : null;
+          await evalVal(
+            `window.__recordHelpers.setElementSize(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${curW}, ${curH})`
+          );
+          if (cursorEnabled) {
+            const curRect = await evalVal<ResolvedRect | null>(
+              `window.__recordHelpers.getRect(${JSON.stringify(s.selector)}, ${JSON.stringify({
+                frame: s.frame ?? null,
+                anchor: "bottom-right",
+                offsetX: -6,
+                offsetY: -6,
+                scrollIntoView: false,
+              })})`
+            );
+            if (curRect) {
+              cursorMirror.x = curRect.x;
+              cursorMirror.y = curRect.y;
+              await evalVal(
+                `window.__recordHelpers.setCursor(${curRect.x}, ${curRect.y}, true)`
+              );
+            }
+          }
+        });
+
+        cursorMirror.pressed = false;
+        if (cursorEnabled) {
+          await evalVal("window.__recordHelpers.setCursorPressed(false)");
+          await setPointerState(prevPointer);
+        }
+        await sleep(s.releaseDuration ?? 180);
+      } else if (action === "setColorScheme") {
+        const s = rawStep as Extract<typeof rawStep, { action: "setColorScheme" }>;
+        const value = s.value === "dark" ? "dark" : "light";
+        await send("Emulation.setEmulatedMedia", {
+          features: [
+            { name: "prefers-color-scheme", value },
+            { name: "prefers-reduced-motion", value: reducedMotion },
+          ],
+        });
+        await sleep(s.duration ?? 400);
+      } else if (action === "eval") {
+        const s = rawStep as Extract<typeof rawStep, { action: "eval" }>;
+        if (typeof s.expression !== "string") {
+          throw new Error('Step action "eval" requires a string "expression".');
+        }
+        await evalVal(s.expression, Boolean(s.awaitPromise));
+        if (s.duration && s.duration > 0) {
+          await sleep(s.duration);
+        }
+      }
+    }
+
+    await sleep(80);
+    await evalVal(
+      "window.__recordHelpers && window.__recordHelpers.stopHeartbeat()"
+    ).catch(() => {});
+    const totalDurationSec = Math.max(0.5, (performance.now() - tStartPerf) / 1000);
+    recordingActive = false;
+    await send("Page.stopScreencast").catch(() => {});
+
+    cdp.ws.close();
+    chrome.kill("SIGTERM");
+
+    const totalOutputFrames = Math.max(1, Math.round(totalDurationSec * fps));
+    const frameSequence: Buffer[] = new Array(totalOutputFrames);
+    let srcIdx = 0;
+
+    for (let k = 0; k < totalOutputFrames; k++) {
+      const targetT = k / fps;
+      while (
+        srcIdx + 1 < rawFrames.length &&
+        rawFrames[srcIdx + 1].t <= targetT
+      ) {
+        srcIdx++;
+      }
+      frameSequence[k] = rawFrames[srcIdx].buf;
+    }
+
+    const firstOutputBuf = frameSequence[0] || rawFrames[0].buf;
+
+    if (options.keepFrames) {
+      const parsedOut = path.parse(job.mp4Path);
+      const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
+      await fsp.mkdir(framesDir, { recursive: true });
+      const ext = screencastFormat === "png" ? "png" : "jpg";
+      for (let k = 0; k < frameSequence.length; k++) {
+        await fsp.writeFile(
+          path.join(framesDir, `frame_${String(k).padStart(4, "0")}.${ext}`),
+          frameSequence[k]
+        );
+      }
+    }
+
+    const { mp4Size, av1Size, posterSize } = await encodeMediaOutputs({
+      ffmpegBin: options.ffmpegBin,
+      av1Encoder: options.av1Encoder,
+      encodeAv1: options.encodeAv1,
+      generatePoster: options.generatePoster,
+      fps,
+      outputWidth,
+      outputHeight,
+      screencastFormat,
+      frameSequence,
+      posterSourceBuf: explicitPosterBuf || firstOutputBuf,
+      tmpDir,
+      mp4Path: job.mp4Path,
+      av1Path: job.av1Path,
+      posterPath: job.posterPath,
+    });
+
+    const rawMeta = await sharp(rawFrames[0].buf).metadata();
+    const durationSec = (totalOutputFrames / fps).toFixed(1);
+    const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
+    const posterSummary =
+      posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";
+    const relOut = path.relative(process.cwd(), job.mp4Path) || job.mp4Path;
+    console.log(
+      `  ✓ ${relOut} (${outputWidth}×${outputHeight} [raw ${rawMeta.width}×${rawMeta.height}], ${durationSec}s, ${totalOutputFrames}f [${rawFrames.length} raw], H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`
+    );
+  } finally {
+    if (cdp?.ws && cdp.ws.readyState === WebSocket.OPEN) {
+      cdp.ws.close();
+    }
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill("SIGTERM");
+      await sleep(150);
+      if (chrome.exitCode === null) chrome.kill("SIGKILL");
+    }
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}

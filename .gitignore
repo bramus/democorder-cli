@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.mp4
+*.avif
+*-frames/
+.DS_Store
+npm-debug.log*

@@ -1,0 +1,250 @@
+#!/usr/bin/env node
+/**
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * CLI video recorder for portable `recording.json` files.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { findChrome } from "./cdp.js";
+import { detectAv1Encoder, findFfmpeg } from "./encode.js";
+import {
+  loadRecordingJsonFile,
+  recordJob,
+  type RecordJob,
+} from "./recorder.js";
+
+interface CliArgs {
+  files: string[];
+  out?: string;
+  urlOverride?: string;
+  baseUrl?: string;
+  encodeAv1: boolean;
+  generatePoster: boolean;
+  dryRun: boolean;
+  keepFrames: boolean;
+  chromePath?: string;
+  ffmpegPath?: string;
+  concurrency: number;
+}
+
+function printUsage(): void {
+  console.log(`Usage: demorecorder-recorder [options] <recording.json> [more.json ...]
+
+Records scripted, real-time 1x demo videos from portable recording.json files.
+Reads the target "url" field stored in each JSON file (auto-converting
+CodePen 2.0 URLs to *.codepen.dev), runs the scripted interactions in headless
+Chrome via CDP, resamples frames onto a constant-frame-rate timeline, and
+outputs H.264 .mp4, optional AV1 -av1.mp4, and an .avif poster image.
+
+Options:
+  -o, --out <path>       Output .mp4 file path (single JSON) or output directory
+                         (multiple JSONs, or path ending in /). Defaults to
+                         <dir-of-json>/<basename>.mp4.
+  -u, --url <url>        Override the "url" field in recording.json
+  --base-url <origin>    Base origin for relative URLs (e.g. http://127.0.0.1:3000)
+  --no-av1               Skip generating companion -av1.mp4 video
+  --no-poster            Skip generating companion .avif poster image
+  --dry-run              Validate JSON file(s) and resolved URLs without recording
+  --keep-frames          Keep captured frames next to output video (debug)
+  --chrome <path>        Path to Chrome binary (defaults to CHROME_BIN or auto-detect)
+  --ffmpeg <path>        Path to ffmpeg binary (defaults to FFMPEG_BIN or auto-detect)
+  --concurrency <n>      Parallel recordings for multiple files (1–8, default: 1)
+  -h, --help             Show this help message`);
+}
+
+function parseCliArgs(argv: string[]): CliArgs {
+  const args: CliArgs = {
+    files: [],
+    encodeAv1: true,
+    generatePoster: true,
+    dryRun: false,
+    keepFrames: false,
+    concurrency: 1,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") continue;
+    if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else if (arg === "-o" || arg === "--out") {
+      args.out = argv[++i];
+      if (!args.out) throw new Error(`Missing path after ${arg}.`);
+    } else if (arg.startsWith("--out=")) {
+      args.out = arg.slice("--out=".length);
+    } else if (arg === "-u" || arg === "--url") {
+      args.urlOverride = argv[++i];
+      if (!args.urlOverride) throw new Error(`Missing URL after ${arg}.`);
+    } else if (arg.startsWith("--url=")) {
+      args.urlOverride = arg.slice("--url=".length);
+    } else if (arg === "--base-url") {
+      args.baseUrl = argv[++i];
+      if (!args.baseUrl) throw new Error("Missing origin after --base-url.");
+    } else if (arg.startsWith("--base-url=")) {
+      args.baseUrl = arg.slice("--base-url=".length);
+    } else if (arg === "--no-av1") {
+      args.encodeAv1 = false;
+    } else if (arg === "--av1") {
+      args.encodeAv1 = true;
+    } else if (arg === "--no-poster") {
+      args.generatePoster = false;
+    } else if (arg === "--dry-run") {
+      args.dryRun = true;
+    } else if (arg === "--keep-frames") {
+      args.keepFrames = true;
+    } else if (arg === "--chrome") {
+      args.chromePath = argv[++i];
+      if (!args.chromePath) throw new Error("Missing path after --chrome.");
+    } else if (arg.startsWith("--chrome=")) {
+      args.chromePath = arg.slice("--chrome=".length);
+    } else if (arg === "--ffmpeg") {
+      args.ffmpegPath = argv[++i];
+      if (!args.ffmpegPath) throw new Error("Missing path after --ffmpeg.");
+    } else if (arg.startsWith("--ffmpeg=")) {
+      args.ffmpegPath = arg.slice("--ffmpeg=".length);
+    } else if (arg === "--concurrency") {
+      const val = Number.parseInt(argv[++i] ?? "", 10);
+      if (!Number.isInteger(val) || val < 1 || val > 8) {
+        throw new Error("Invalid --concurrency value: expected integer 1–8.");
+      }
+      args.concurrency = val;
+    } else if (arg.startsWith("--concurrency=")) {
+      const val = Number.parseInt(arg.slice("--concurrency=".length), 10);
+      if (!Number.isInteger(val) || val < 1 || val > 8) {
+        throw new Error("Invalid --concurrency value: expected integer 1–8.");
+      }
+      args.concurrency = val;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    } else {
+      args.files.push(arg);
+    }
+  }
+
+  return args;
+}
+
+function buildJobs(args: CliArgs): RecordJob[] {
+  if (args.files.length === 0) {
+    printUsage();
+    process.exit(1);
+  }
+
+  const outIsDirectory =
+    Boolean(args.out) &&
+    (args.files.length > 1 ||
+      args.out!.endsWith(path.sep) ||
+      args.out!.endsWith("/") ||
+      (fs.existsSync(args.out!) && fs.statSync(args.out!).isDirectory()));
+
+  return args.files.map((rawFile) => {
+    if (rawFile.includes("\0")) {
+      throw new Error("Input file path contains invalid characters.");
+    }
+    const jsonPath = path.resolve(rawFile);
+    if (!fs.existsSync(jsonPath) || !fs.statSync(jsonPath).isFile()) {
+      throw new Error(`Recording config file not found: "${rawFile}".`);
+    }
+
+    const parsedJson = path.parse(jsonPath);
+    const stem = parsedJson.name.replace(/\.recording$/i, "") || "recording";
+
+    let mp4Path: string;
+    if (args.out) {
+      if (args.out.includes("\0")) {
+        throw new Error("Output path contains invalid characters.");
+      }
+      if (outIsDirectory) {
+        mp4Path = path.resolve(args.out, `${stem}.mp4`);
+      } else {
+        const resolvedOut = path.resolve(args.out);
+        mp4Path = resolvedOut.toLowerCase().endsWith(".mp4")
+          ? resolvedOut
+          : `${resolvedOut}.mp4`;
+      }
+    } else {
+      mp4Path = path.join(parsedJson.dir, `${stem}.mp4`);
+    }
+
+    const parsedOut = path.parse(mp4Path);
+    const av1Path = path.join(parsedOut.dir, `${parsedOut.name}-av1.mp4`);
+    const posterPath = path.join(parsedOut.dir, `${parsedOut.name}.avif`);
+    const label = path.relative(process.cwd(), jsonPath) || parsedJson.base;
+
+    return { jsonPath, mp4Path, av1Path, posterPath, label };
+  });
+}
+
+async function main(): Promise<void> {
+  const args = parseCliArgs(process.argv.slice(2));
+  const jobs = buildJobs(args);
+
+  if (args.dryRun) {
+    console.log(`Validating ${jobs.length} recording file(s)...`);
+    for (const job of jobs) {
+      const { config, resolvedUrl, urlNote } = await loadRecordingJsonFile(
+        job.jsonPath,
+        { urlOverride: args.urlOverride, baseUrl: args.baseUrl }
+      );
+      console.log(
+        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${config.steps.length} steps) → ${path.relative(process.cwd(), job.mp4Path) || job.mp4Path}`
+      );
+    }
+    console.log("All recording files are valid.");
+    process.exit(0);
+  }
+
+  const chromeBin = findChrome(args.chromePath);
+  const ffmpegBin = findFfmpeg(args.ffmpegPath);
+  const av1Encoder = args.encodeAv1 ? detectAv1Encoder(ffmpegBin) : null;
+  const workerCount = Math.min(args.concurrency, jobs.length);
+
+  console.log(`Chrome: ${chromeBin}`);
+  console.log(`ffmpeg: ${ffmpegBin}${av1Encoder ? ` (AV1: ${av1Encoder})` : ""}`);
+
+  let cursorIdx = 0;
+  const failures: Array<{ label: string; error: string }> = [];
+
+  const runWorker = async () => {
+    while (cursorIdx < jobs.length) {
+      const job = jobs[cursorIdx++];
+      try {
+        await recordJob(job, {
+          chromeBin,
+          ffmpegBin,
+          av1Encoder,
+          encodeAv1: args.encodeAv1 && Boolean(av1Encoder),
+          generatePoster: args.generatePoster,
+          keepFrames: args.keepFrames,
+          urlOverride: args.urlOverride,
+          baseUrl: args.baseUrl,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error(`  ✗ Failed recording ${job.label}: ${message}`);
+        failures.push({ label: job.label, error: message });
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  if (jobs.length > 1) {
+    console.log(
+      `\nFinished: ${jobs.length - failures.length}/${jobs.length} recording(s) succeeded.`
+    );
+  }
+  if (failures.length > 0) {
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+main().catch((err) => {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});

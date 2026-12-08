@@ -1,0 +1,41 @@
+# demorecorder-recorder
+
+Headless Chrome CDP video recorder CLI for portable `recording.json` files built with [demorecorder-studio](../demorecorder-studio) and [demorecorder-lib](../demorecorder-lib).
+
+## Setup
+
+Make sure `../demorecorder-lib` is built first, then install and build:
+
+```sh
+npm install
+npm run build
+```
+
+## Usage
+
+```sh
+# Using npm script
+npm run record -- path/to/recording.json
+
+# Or via installed/linked binary
+npx demorecorder-recorder path/to/recording.json
+```
+
+### Options
+
+| Flag | Description |
+| --- | --- |
+| `-o, --out <path>` | Output `.mp4` path (single input) or output directory (multiple inputs). Defaults to `<dir>/<stem>.mp4`. |
+| `-u, --url <url>` | Override `"url"` from `recording.json` (auto-converts CodePen 2.0 URLs to `*.codepen.dev`). |
+| `--base-url <origin>` | Origin to prepend when `recording.json` uses a relative `url` (e.g. `http://127.0.0.1:5173`). |
+| `--no-av1` | Skip companion `-av1.mp4` encode. |
+| `--no-poster` | Skip companion `.avif` poster generation. |
+| `--dry-run` | Validate `recording.json` file(s) and resolved URLs without launching Chrome. |
+| `--keep-frames` | Save resampled frames alongside output for debugging. |
+| `--chrome <path>` | Custom Chrome/Chromium binary (or `CHROME_BIN`). |
+| `--ffmpeg <path>` | Custom `ffmpeg` binary (or `FFMPEG_BIN`). |
+| `--concurrency <n>` | Parallel recordings when passing multiple JSON files (`1`–`8`). |
+
+## License
+
+Apache-2.0

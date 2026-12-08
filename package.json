@@ -1,0 +1,31 @@
+{
+  "name": "demorecorder-recorder",
+  "version": "0.1.0",
+  "description": "Headless Chrome CDP video recorder CLI for portable recording.json demo scripts.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "demorecorder-recorder": "./dist/index.js",
+    "demorecorder": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "record": "node ./dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "demorecorder-lib": "file:../demorecorder-lib",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

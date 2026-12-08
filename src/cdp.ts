@@ -1,0 +1,341 @@
+/**
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+export const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+export interface CdpSession {
+  ws: WebSocket;
+  send: <T = Record<string, unknown>>(
+    method: string,
+    params?: Record<string, unknown>
+  ) => Promise<T>;
+  on: (method: string, cb: (params: Record<string, unknown>) => void) => () => void;
+  once: (method: string, timeoutMs?: number) => Promise<Record<string, unknown>>;
+}
+
+export interface LaunchedChrome {
+  chrome: ChildProcess;
+  pageWsUrl: string;
+}
+
+export function findChrome(explicitPath?: string | null): string {
+  const override = explicitPath || process.env.CHROME_BIN;
+  if (override) {
+    if (override.includes("\0")) {
+      throw new Error("Chrome binary path contains invalid characters.");
+    }
+    const resolved = path.resolve(override);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`Chrome binary not found at "${override}".`);
+    }
+    return resolved;
+  }
+
+  const candidates = [
+    "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+    "/Applications/Google Chrome Dev.app/Contents/MacOS/Google Chrome Dev",
+    "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/google-chrome-unstable",
+    "/usr/bin/google-chrome-beta",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ];
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+
+  throw new Error(
+    "Could not find Google Chrome (Canary/Dev/Beta/Stable). Set CHROME_BIN or pass --chrome <path>."
+  );
+}
+
+export async function createCdpSession(wsUrl: string): Promise<CdpSession> {
+  const ws = new WebSocket(wsUrl);
+
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      ws.removeEventListener("open", onOpen);
+      ws.removeEventListener("error", onError);
+      ws.removeEventListener("close", onClose);
+    };
+    const onOpen = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (event: Event) => {
+      cleanup();
+      const ev = event as { message?: string; error?: { message?: string } };
+      const detail = ev?.message || ev?.error?.message || "WebSocket connection failed";
+      reject(new Error(`CDP WebSocket error: ${detail}`));
+    };
+    const onClose = (event: Event) => {
+      cleanup();
+      const ev = event as { code?: number };
+      reject(
+        new Error(
+          `CDP WebSocket closed before opening (code ${ev?.code ?? "unknown"})`
+        )
+      );
+    };
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("error", onError);
+    ws.addEventListener("close", onClose);
+  });
+
+  let nextId = 1;
+  let disconnectError: Error | null = null;
+  const pending = new Map<
+    number,
+    { resolve: (val: unknown) => void; reject: (err: Error) => void }
+  >();
+  const listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>();
+  const disconnectWaiters = new Set<(err: Error) => void>();
+
+  const rejectAllPending = (err: Error) => {
+    if (!disconnectError) {
+      disconnectError = err;
+    }
+    for (const { reject } of pending.values()) {
+      reject(disconnectError);
+    }
+    pending.clear();
+    for (const rejectWaiter of [...disconnectWaiters]) {
+      rejectWaiter(disconnectError);
+    }
+    disconnectWaiters.clear();
+  };
+
+  ws.addEventListener("error", (event: Event) => {
+    const ev = event as { message?: string; error?: { message?: string } };
+    const detail = ev?.message || ev?.error?.message || "WebSocket error";
+    rejectAllPending(new Error(`CDP WebSocket error: ${detail}`));
+  });
+
+  ws.addEventListener("close", (event: Event) => {
+    const ev = event as { code?: number; reason?: string };
+    const reason = ev?.reason ? ` (${ev.reason})` : "";
+    rejectAllPending(
+      new Error(`CDP WebSocket closed (code ${ev?.code ?? "unknown"})${reason}`)
+    );
+  });
+
+  ws.addEventListener("message", (event: MessageEvent) => {
+    const msg = JSON.parse(String(event.data)) as {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: unknown;
+      error?: { code: number; message: string };
+    };
+    if (msg.id && pending.has(msg.id)) {
+      const entry = pending.get(msg.id)!;
+      pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+      } else {
+        entry.resolve(msg.result);
+      }
+    } else if (msg.method && listeners.has(msg.method)) {
+      for (const cb of [...listeners.get(msg.method)!]) {
+        cb(msg.params ?? {});
+      }
+    }
+  });
+
+  const send: CdpSession["send"] = <T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {}
+  ): Promise<T> => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(
+        disconnectError ??
+          new Error(
+            `Cannot send CDP command "${method}": WebSocket is not open (readyState=${ws.readyState})`
+          )
+      );
+    }
+    return new Promise<T>((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, {
+        resolve: resolve as (val: unknown) => void,
+        reject,
+      });
+      try {
+        ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        pending.delete(id);
+        reject(err as Error);
+      }
+    });
+  };
+
+  const on: CdpSession["on"] = (method, cb) => {
+    if (!listeners.has(method)) listeners.set(method, new Set());
+    listeners.get(method)!.add(cb);
+    return () => {
+      listeners.get(method)?.delete(cb);
+    };
+  };
+
+  const once: CdpSession["once"] = (method, timeoutMs = 15000) => {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(
+        disconnectError ??
+          new Error(
+            `Cannot wait for CDP event "${method}": WebSocket is not open (readyState=${ws.readyState})`
+          )
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const onDisconnect = (err: Error) => {
+        clearTimeout(timer);
+        off();
+        disconnectWaiters.delete(onDisconnect);
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        off();
+        disconnectWaiters.delete(onDisconnect);
+        reject(new Error(`Timed out waiting for CDP event ${method}`));
+      }, timeoutMs);
+      const off = on(method, (params) => {
+        clearTimeout(timer);
+        off();
+        disconnectWaiters.delete(onDisconnect);
+        resolve(params);
+      });
+      disconnectWaiters.add(onDisconnect);
+    });
+  };
+
+  return { ws, send, on, once };
+}
+
+export async function launchChrome(
+  chromeBin: string,
+  profileDir: string,
+  extraFlags: string[] = []
+): Promise<LaunchedChrome> {
+  const args = [
+    "--headless=new",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--autoplay-policy=no-user-gesture-required",
+    "--enable-experimental-web-platform-features",
+    "--remote-debugging-port=0",
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-allow-origins=*",
+    `--user-data-dir=${profileDir}`,
+    ...extraFlags,
+    "about:blank",
+  ];
+
+  const chrome = spawn(chromeBin, args, {
+    stdio: ["ignore", "ignore", "pipe"],
+    shell: false,
+  });
+
+  const terminateChrome = async () => {
+    if (!chrome.pid || chrome.exitCode !== null) return;
+    try {
+      chrome.kill("SIGTERM");
+    } catch {
+      return;
+    }
+    await sleep(150);
+    if (chrome.exitCode === null) {
+      try {
+        chrome.kill("SIGKILL");
+      } catch {
+        // Ignore if exited
+      }
+    }
+  };
+
+  try {
+    const browserWsUrl = await new Promise<string>((resolve, reject) => {
+      let stderrBuf = "";
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        chrome.stderr?.off("data", onStderr);
+        chrome.stderr?.resume();
+        chrome.off("exit", onExit);
+        chrome.off("error", onError);
+      };
+
+      const onStderr = (chunk: Buffer) => {
+        stderrBuf += chunk.toString();
+        const match = stderrBuf.match(
+          /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)/
+        );
+        if (match && !settled) {
+          settled = true;
+          cleanup();
+          resolve(match[1]);
+        }
+      };
+
+      const onExit = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Chrome exited early (${code}):\n${stderrBuf}`));
+      };
+
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(`Failed to spawn Chrome: ${err.message}`));
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          chrome.kill("SIGTERM");
+        } catch {}
+        reject(new Error(`Timed out starting Chrome:\n${stderrBuf}`));
+      }, 20000);
+
+      chrome.stderr?.on("data", onStderr);
+      chrome.once("exit", onExit);
+      chrome.once("error", onError);
+    });
+
+    const { origin } = new URL(browserWsUrl.replace(/^ws:/, "http:"));
+    const listRes = await fetch(`${origin}/json/list`);
+    if (!listRes.ok) {
+      throw new Error(`Chrome /json/list returned HTTP ${listRes.status}`);
+    }
+    const targets = (await listRes.json()) as Array<{
+      type?: string;
+      webSocketDebuggerUrl?: string;
+    }>;
+    const pageTarget = targets.find((t) => t.type === "page");
+    if (!pageTarget?.webSocketDebuggerUrl) {
+      throw new Error("Could not find Chrome page debugging target.");
+    }
+
+    return { chrome, pageWsUrl: pageTarget.webSocketDebuggerUrl };
+  } catch (err) {
+    await terminateChrome();
+    throw err;
+  }
+}
