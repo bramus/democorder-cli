@@ -886,6 +886,52 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       return { x: x + offsetX, y: y + offsetY };
     }
 
+    const NON_TEXT_INPUT_TYPES = new Set([
+      "button",
+      "checkbox",
+      "color",
+      "file",
+      "hidden",
+      "image",
+      "radio",
+      "range",
+      "reset",
+      "submit",
+    ]);
+
+    function getDeepActiveElement(doc = document) {
+      let active = doc ? doc.activeElement : null;
+      while (active) {
+        if (active.shadowRoot && active.shadowRoot.activeElement) {
+          active = active.shadowRoot.activeElement;
+        } else if (active.tagName === "IFRAME") {
+          try {
+            const inner = active.contentDocument && active.contentDocument.activeElement;
+            if (!inner || inner === active) break;
+            active = inner;
+          } catch {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+      return active;
+    }
+
+    function isEditableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.tagName === "TEXTAREA") {
+        return !el.disabled && !el.readOnly;
+      }
+      if (el.tagName === "INPUT") {
+        if (el.disabled || el.readOnly) return false;
+        const type = String(el.type || "text").toLowerCase();
+        return !NON_TEXT_INPUT_TYPES.has(type);
+      }
+      return Boolean(el.isContentEditable);
+    }
+
     window.__recordHelpers = {
       promoteOverlay() {
         ensureOverlayDom();
@@ -1092,6 +1138,21 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         if (document.activeElement && typeof document.activeElement.blur === "function") {
           document.activeElement.blur();
         }
+      },
+      hasEditableFocus() {
+        return isEditableElement(getDeepActiveElement(document));
+      },
+      clearActiveEditable() {
+        const el = getDeepActiveElement(document);
+        if (!isEditableElement(el)) return false;
+        if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+          el.value = "";
+        } else if (el.isContentEditable) {
+          el.textContent = "";
+        }
+        const EventCtor = el.ownerDocument?.defaultView?.Event || Event;
+        el.dispatchEvent(new EventCtor("input", { bubbles: true, composed: true }));
+        return true;
       },
       clearInput(selector, frameSelector) {
         const found = queryDeep(selector, frameSelector);

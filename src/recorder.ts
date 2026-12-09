@@ -18,6 +18,7 @@ import {
   DEFAULT_HEIGHT,
   DEFAULT_WIDTH,
   EASINGS,
+  isFocusedElementSelector,
   normalizePointerType,
   parseCoordinate,
   parseKeySpec,
@@ -965,11 +966,30 @@ export async function recordJob(
         if (typeof s.text !== "string") {
           throw new Error('Step action "type" requires a string "text".');
         }
+        const trimmedSelector = typeof s.selector === "string" ? s.selector.trim() : "";
+        const useFocused = isFocusedElementSelector(trimmedSelector);
+        if (!trimmedSelector) {
+          continue;
+        }
+
         const prevPointer = cursorMirror.type;
-        if (typeof s.selector === "string" && s.selector.trim()) {
+        let changedPointer = false;
+
+        if (useFocused) {
+          const hasFocus = await evalVal<boolean>(
+            "window.__recordHelpers.hasEditableFocus()"
+          );
+          if (!hasFocus) {
+            continue;
+          }
+          if (s.clear) {
+            await evalVal("window.__recordHelpers.clearActiveEditable()");
+          }
+        } else {
           const pt = await resolveStepPoint(s);
           if (cursorEnabled) {
             await setPointerState(s.pointer ?? "text", true);
+            changedPointer = true;
             await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
           }
           if (s.click !== false) {
@@ -1000,11 +1020,11 @@ export async function recordJob(
             }
           }
           await evalVal(
-            `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+            `window.__recordHelpers.focusElement(${JSON.stringify(trimmedSelector)}, ${JSON.stringify(s.frame ?? null)})`
           );
           if (s.clear) {
             await evalVal(
-              `window.__recordHelpers.clearInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              `window.__recordHelpers.clearInput(${JSON.stringify(trimmedSelector)}, ${JSON.stringify(s.frame ?? null)})`
             );
           }
           if (s.click !== false) {
@@ -1061,7 +1081,7 @@ export async function recordJob(
           await sleep(charDelay);
         }
 
-        if (cursorEnabled && s.restorePointer !== false) {
+        if (changedPointer && cursorEnabled && s.restorePointer !== false) {
           await setPointerState(prevPointer);
         }
         await sleep(s.duration ?? 250);

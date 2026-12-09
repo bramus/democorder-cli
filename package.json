@@ -13,7 +13,10 @@
     "README.md"
   ],
   "scripts": {
+    "build:lib": "npm --prefix ../democorder-lib run build",
+    "prebuild": "npm run build:lib",
     "build": "tsc && chmod +x dist/index.js",
+    "pretypecheck": "npm run build:lib",
     "typecheck": "tsc --noEmit",
     "record": "node ./dist/index.js"
   },
