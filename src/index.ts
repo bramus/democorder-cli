@@ -31,7 +31,7 @@ interface CliArgs {
 }
 
 function printUsage(): void {
-  console.log(`🌸 The Democorder CLI
+  console.log(`🌸 The Democorder CLI — Reproducible web demo recordings
 Usage: democorder [options] <recording.json> [more.json ...]
 
 Records scripted, real-time 1x demo videos from portable recording.json files.

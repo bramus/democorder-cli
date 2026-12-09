@@ -1,7 +1,7 @@
 {
   "name": "democorder-cli",
   "version": "0.1.0",
-  "description": "🌸 The Democorder CLI — Headless Chrome CDP video recorder for portable recording.json demo scripts.",
+  "description": "🌸 The Democorder CLI — Reproducible web demo recordings via headless Chrome CDP.",
   "type": "module",
   "license": "Apache-2.0",
   "bin": {
