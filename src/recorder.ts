@@ -165,7 +165,7 @@ export function resolveTargetUrl(
   configUrl: string | undefined,
   urlOverride?: string,
   baseUrl?: string
-): { url: string; note?: string } {
+): { url: string; candidates: string[]; note?: string } {
   const chosen = (urlOverride ?? configUrl ?? "").trim();
   if (!chosen) {
     throw new Error(
@@ -180,18 +180,63 @@ export function resolveTargetUrl(
       );
     }
     const base = convertSourceUrl(baseUrl);
-    const joined = new URL(chosen, base.url).toString();
-    return { url: joined };
+    const joined = new URL(chosen, base.previewUrl).toString();
+    return { url: joined, candidates: [joined] };
   }
 
   const converted = convertSourceUrl(chosen);
-  return { url: converted.url, note: converted.converted ? converted.note : undefined };
+  return {
+    url: converted.previewUrl,
+    candidates: converted.previewUrls,
+    note: converted.converted ? converted.note : undefined,
+  };
+}
+
+/**
+ * Resolves the first reachable preview URL from ordered candidates (used for
+ * CodePen 2.0 URLs with both `penId` and `secretHash`: tries `<penId>.codepen.dev`
+ * first and falls back to `<secretHash>.codepen.dev` when `<penId>` returns 404/403).
+ */
+export async function resolveReachableTargetUrl(candidates: string[]): Promise<string> {
+  if (candidates.length <= 1) {
+    return candidates[0] ?? "";
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      const res = await fetch(candidate, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(8000),
+        headers: {
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+          "User-Agent": "TheDemocorderCLI/0.1",
+        },
+      });
+      void res.body?.cancel().catch(() => {});
+      if ((res.status === 404 || res.status === 403) && i + 1 < candidates.length) {
+        continue;
+      }
+      return candidate;
+    } catch {
+      if (i + 1 < candidates.length) {
+        continue;
+      }
+      return candidate;
+    }
+  }
+  return candidates[0];
 }
 
 export async function loadRecordingJsonFile(
   jsonPath: string,
   options: { urlOverride?: string; baseUrl?: string } = {}
-): Promise<{ config: RecordingConfig; resolvedUrl: string; urlNote?: string }> {
+): Promise<{
+  config: RecordingConfig;
+  resolvedUrl: string;
+  candidates: string[];
+  urlNote?: string;
+}> {
   const rawText = await fsp.readFile(jsonPath, "utf8");
   const parsed: unknown = JSON.parse(rawText);
   const sanitized = stripUnsafeKeys(parsed);
@@ -202,23 +247,24 @@ export async function loadRecordingJsonFile(
     allowRelativeUrl: Boolean(options.baseUrl),
   });
 
-  const { url: resolvedUrl, note: urlNote } = resolveTargetUrl(
-    sanitized.url,
-    options.urlOverride,
-    options.baseUrl
-  );
+  const {
+    url: resolvedUrl,
+    candidates,
+    note: urlNote,
+  } = resolveTargetUrl(sanitized.url, options.urlOverride, options.baseUrl);
 
-  return { config: sanitized, resolvedUrl, urlNote };
+  return { config: sanitized, resolvedUrl, candidates, urlNote };
 }
 
 export async function recordJob(
   job: RecordJob,
   options: RecordRuntimeOptions
 ): Promise<void> {
-  const { config, resolvedUrl, urlNote } = await loadRecordingJsonFile(job.jsonPath, {
+  const { config, candidates, urlNote } = await loadRecordingJsonFile(job.jsonPath, {
     urlOverride: options.urlOverride,
     baseUrl: options.baseUrl,
   });
+  const resolvedUrl = await resolveReachableTargetUrl(candidates);
 
   const fps =
     typeof config.fps === "number" && Number.isFinite(config.fps) && config.fps > 0
