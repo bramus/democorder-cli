@@ -1532,13 +1532,15 @@ export async function recordJob(
         });
         const startW = startPt.rect!.width;
         const startH = startPt.rect!.height;
-        const targetW = s.width !== undefined ? Number(s.width) : startW;
-        const targetH = s.height !== undefined ? Number(s.height) : null;
+        const hasTargetW = s.width !== undefined;
+        const hasTargetH = s.height !== undefined;
+        const targetW = hasTargetW ? Number(s.width) : null;
+        const targetH = hasTargetH ? Number(s.height) : null;
         const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
 
         const prevPointer = cursorMirror.type;
         if (cursorEnabled) {
-          await setPointerState("ew-resize", true);
+          await setPointerState(!hasTargetW && hasTargetH ? "ns-resize" : "ew-resize", true);
           await moveCursorTo(startPt.x, startPt.y, s.moveDuration ?? 280);
           cursorMirror.pressed = true;
           await evalVal("window.__recordHelpers.setCursorPressed(true)");
@@ -1546,7 +1548,7 @@ export async function recordJob(
 
         await animateOver(s.duration ?? 900, async (rawT) => {
           const t = easingFn(rawT);
-          const curW = startW + (targetW - startW) * t;
+          const curW = targetW !== null ? startW + (targetW - startW) * t : null;
           const curH = targetH !== null ? startH + (targetH - startH) * t : null;
           await evalVal(
             `window.__recordHelpers.setElementSize(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${curW}, ${curH})`
