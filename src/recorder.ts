@@ -738,10 +738,8 @@ export async function recordJob(
             await evalVal("window.__recordHelpers.setCursorPressed(false)");
           }
           const settleMs = s.duration ?? 240;
-          const ringEnabled =
-            s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
           const ringMs = Math.min(260, settleMs);
-          await playClickRing(pt.x, pt.y, ringMs, ringEnabled);
+          await playClickRing(pt.x, pt.y, ringMs, clickEffectDefault);
           if (settleMs > ringMs) {
             await sleep(settleMs - ringMs);
           }
@@ -975,6 +973,10 @@ export async function recordJob(
             await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
           }
           if (s.click !== false) {
+            cursorMirror.pressed = true;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(true)");
+            }
             await send("Input.dispatchMouseEvent", {
               type: "mousePressed",
               x: pt.x,
@@ -983,6 +985,7 @@ export async function recordJob(
               buttons: 1,
               clickCount: 1,
             });
+            await sleep(60);
             await send("Input.dispatchMouseEvent", {
               type: "mouseReleased",
               x: pt.x,
@@ -991,6 +994,10 @@ export async function recordJob(
               buttons: 0,
               clickCount: 1,
             });
+            cursorMirror.pressed = false;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(false)");
+            }
           }
           await evalVal(
             `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
@@ -1000,7 +1007,11 @@ export async function recordJob(
               `window.__recordHelpers.clearInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
             );
           }
-          await sleep(60);
+          if (s.click !== false) {
+            await playClickRing(pt.x, pt.y, 200, clickEffectDefault);
+          } else {
+            await sleep(60);
+          }
         }
 
         const charDelay =
@@ -1250,9 +1261,7 @@ export async function recordJob(
             cursorMirror.pressed = false;
             if (cursorEnabled) {
               await evalVal("window.__recordHelpers.setCursorPressed(false)");
-              const ringEnabled =
-                s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
-              await playClickRing(optRect.x, optRect.y, 200, ringEnabled);
+              await playClickRing(optRect.x, optRect.y, 200, clickEffectDefault);
             }
             pickedVisually = true;
           } else {
@@ -1279,9 +1288,7 @@ export async function recordJob(
           if (cursorEnabled) {
             cursorMirror.pressed = false;
             await evalVal("window.__recordHelpers.setCursorPressed(false)");
-            const ringEnabled =
-              s.clickEffect !== undefined ? Boolean(s.clickEffect) : clickEffectDefault;
-            await playClickRing(pt.x, pt.y, 200, ringEnabled);
+            await playClickRing(pt.x, pt.y, 200, clickEffectDefault);
           }
         }
 
@@ -1322,45 +1329,86 @@ export async function recordJob(
         const keepSnap = Boolean(s.keepSnap);
         const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
 
-        const state = await evalVal<{
-          currentPos: number;
-          maxRange: number;
-        } | null>(
-          `window.__recordHelpers.getScrollState(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)})`
-        );
-        if (!state) {
-          throw new Error(`Could not find scroll container "${target || "auto"}".`);
-        }
+        if (typeof s.selector === "string" && s.selector.trim()) {
+          const elSelector = s.selector.trim();
+          const elTarget = await evalVal<{
+            startX: number;
+            startY: number;
+            endX: number;
+            endY: number;
+            maxRangeX: number;
+            maxRangeY: number;
+          } | null>(
+            `window.__recordHelpers.getScrollElementTarget(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${JSON.stringify(elSelector)}, ${JSON.stringify(s.block ?? "center")}, ${JSON.stringify(s.inline ?? "center")})`
+          );
+          if (!elTarget) {
+            throw new Error(`Could not find scroll target element "${elSelector}".`);
+          }
 
-        const startPos = state.currentPos;
-        let endPos = startPos;
-        if (s.by !== undefined) {
-          endPos = Math.max(0, Math.min(state.maxRange, startPos + Number(s.by)));
-        } else if (s.to !== undefined) {
-          endPos = parseScrollTarget(s.to, state.maxRange);
+          let snapHandle: number | null = null;
+          if (!keepSnap) {
+            snapHandle = await evalVal<number | null>(
+              `window.__recordHelpers.suspendScrollSnap(${JSON.stringify(target)}, ${JSON.stringify(frame)}, null, null, ${JSON.stringify(elSelector)})`
+            ).catch(() => null);
+          }
+
+          try {
+            await animateOver(s.duration ?? 1200, async (rawT) => {
+              const t = easingFn(rawT);
+              const curX = elTarget.startX + (elTarget.endX - elTarget.startX) * t;
+              const curY = elTarget.startY + (elTarget.endY - elTarget.startY) * t;
+              await evalVal(
+                `window.__recordHelpers.setScrollOffsets(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${curX}, ${curY}, ${JSON.stringify(elSelector)})`
+              );
+            });
+          } finally {
+            if (snapHandle !== null) {
+              await evalVal(
+                `window.__recordHelpers.restoreScrollSnap(${snapHandle})`
+              ).catch(() => {});
+            }
+          }
         } else {
-          throw new Error('Step action "scroll" requires "to" or "by".');
-        }
+          const state = await evalVal<{
+            currentPos: number;
+            maxRange: number;
+          } | null>(
+            `window.__recordHelpers.getScrollState(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)})`
+          );
+          if (!state) {
+            throw new Error(`Could not find scroll container "${target || "auto"}".`);
+          }
 
-        let snapHandle: number | null = null;
-        if (!keepSnap) {
-          snapHandle = await evalVal<number | null>(
-            `window.__recordHelpers.suspendScrollSnap(${JSON.stringify(target)}, ${JSON.stringify(frame)}, null, null)`
-          ).catch(() => null);
-        }
+          const startPos = state.currentPos;
+          let endPos = startPos;
+          if (s.by !== undefined) {
+            endPos = Math.max(0, Math.min(state.maxRange, startPos + Number(s.by)));
+          } else if (s.to !== undefined) {
+            endPos = parseScrollTarget(s.to, state.maxRange);
+          } else {
+            throw new Error('Step action "scroll" requires "to", "by", or "selector".');
+          }
 
-        try {
-          await animateOver(s.duration ?? 1200, async (rawT) => {
-            const pos = startPos + (endPos - startPos) * easingFn(rawT);
-            await evalVal(
-              `window.__recordHelpers.setScrollPosition(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${pos})`
-            );
-          });
-        } finally {
-          if (snapHandle !== null) {
-            await evalVal(
-              `window.__recordHelpers.restoreScrollSnap(${snapHandle})`
-            ).catch(() => {});
+          let snapHandle: number | null = null;
+          if (!keepSnap) {
+            snapHandle = await evalVal<number | null>(
+              `window.__recordHelpers.suspendScrollSnap(${JSON.stringify(target)}, ${JSON.stringify(frame)}, null, null)`
+            ).catch(() => null);
+          }
+
+          try {
+            await animateOver(s.duration ?? 1200, async (rawT) => {
+              const pos = startPos + (endPos - startPos) * easingFn(rawT);
+              await evalVal(
+                `window.__recordHelpers.setScrollPosition(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${pos})`
+              );
+            });
+          } finally {
+            if (snapHandle !== null) {
+              await evalVal(
+                `window.__recordHelpers.restoreScrollSnap(${snapHandle})`
+              ).catch(() => {});
+            }
           }
         }
         if (s.releaseDuration && s.releaseDuration > 0) {

@@ -604,7 +604,63 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       return { el, doc: root, win, offsetX, offsetY };
     }
 
-    function detectScroller(targetSelector, frameSelector) {
+    function isRootEl(el, doc) {
+      return (
+        el === doc.documentElement ||
+        el === doc.body ||
+        el === doc.scrollingElement
+      );
+    }
+
+    function getParentElementOrHost(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      try {
+        const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+        if (root && root.host && root.host.nodeType === 1) return root.host;
+      } catch {}
+      return null;
+    }
+
+    function parsePx(val) {
+      const n = Number.parseFloat(val);
+      return Number.isFinite(n) ? n : 0;
+    }
+
+    function computeAlignedScrollOffset(
+      curPos,
+      maxRange,
+      portSize,
+      elStart,
+      elSize,
+      align,
+      marginStart,
+      marginEnd
+    ) {
+      if (maxRange <= 0) return curPos;
+      const startEdge = elStart - marginStart;
+      const endEdge = elStart + elSize + marginEnd;
+      const span = endEdge - startEdge;
+      let raw = curPos;
+      if (align === "start") {
+        raw = startEdge;
+      } else if (align === "center") {
+        raw = (startEdge + endEdge) / 2 - portSize / 2;
+      } else if (align === "end") {
+        raw = endEdge - portSize;
+      } else {
+        if (startEdge < curPos && endEdge < curPos + portSize) {
+          raw = span > portSize ? endEdge - portSize : startEdge;
+        } else if (startEdge > curPos && endEdge > curPos + portSize) {
+          raw = span > portSize ? startEdge : endEdge - portSize;
+        } else {
+          raw = curPos;
+        }
+      }
+      return Math.max(0, Math.min(maxRange, raw));
+    }
+
+    function detectScroller(targetSelector, frameSelector, elementSelector) {
       let targetDoc = document;
       let targetWin = window;
 
@@ -636,16 +692,39 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         return { el: found.el, doc: found.el.ownerDocument, win: found.win };
       }
 
+      if (elementSelector) {
+        const elFound = queryDeep(elementSelector, frameSelector);
+        if (elFound && elFound.el) {
+          const elDoc = elFound.el.ownerDocument || targetDoc;
+          const elWin = elFound.win || targetWin;
+          let cur = getParentElementOrHost(elFound.el);
+          while (cur && cur.nodeType === 1) {
+            if (isRootEl(cur, elDoc)) break;
+            const st = elWin.getComputedStyle(cur);
+            const rx = cur.scrollWidth - cur.clientWidth;
+            const ry = cur.scrollHeight - cur.clientHeight;
+            const canX = (st.overflowX === "auto" || st.overflowX === "scroll") && rx > 2;
+            const canY = (st.overflowY === "auto" || st.overflowY === "scroll") && ry > 2;
+            if (canX || canY) {
+              return { el: cur, doc: elDoc, win: elWin };
+            }
+            cur = getParentElementOrHost(cur);
+          }
+          return {
+            el: elDoc.scrollingElement || elDoc.documentElement,
+            doc: elDoc,
+            win: elWin,
+          };
+        }
+      }
+
       const rootScroller = targetDoc.scrollingElement || targetDoc.documentElement;
       const candidates = [rootScroller, ...targetDoc.querySelectorAll("*")];
       let bestEl = null;
       let maxRange = 0;
 
       for (const el of candidates) {
-        const isRoot =
-          el === targetDoc.documentElement ||
-          el === targetDoc.body ||
-          el === targetDoc.scrollingElement;
+        const isRoot = isRootEl(el, targetDoc);
         const st = targetWin.getComputedStyle(el);
         const rx = el.scrollWidth - el.clientWidth;
         const ry = el.scrollHeight - el.clientHeight;
@@ -668,7 +747,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     let nextSnapHandleId = 1;
     const suspendedSnapMap = new Map();
 
-    function collectSnappingScrollers(targetSelector, frameSelector, pointX, pointY) {
+    function collectSnappingScrollers(targetSelector, frameSelector, pointX, pointY, elementSelector) {
       const seen = new Set();
       const result = [];
 
@@ -678,10 +757,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         try {
           const snap = win.getComputedStyle(el).scrollSnapType;
           if (snap && snap !== "none") {
-            const isRoot =
-              el === doc.documentElement ||
-              el === doc.body ||
-              el === doc.scrollingElement;
+            const isRoot = isRootEl(el, doc);
             result.push({ el, win, isRoot });
           }
         } catch {}
@@ -697,8 +773,8 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         checkCandidate(doc.documentElement, doc, win);
       };
 
-      if (targetSelector || frameSelector) {
-        const found = detectScroller(targetSelector, frameSelector);
+      if (targetSelector || frameSelector || elementSelector) {
+        const found = detectScroller(targetSelector, frameSelector, elementSelector);
         if (found && found.el) {
           walkFromElement(found.el, found.doc, found.win);
         }
@@ -1079,8 +1155,14 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         }
         return true;
       },
-      suspendScrollSnap(targetSelector, frameSelector, pointX, pointY) {
-        const targets = collectSnappingScrollers(targetSelector, frameSelector, pointX, pointY);
+      suspendScrollSnap(targetSelector, frameSelector, pointX, pointY, elementSelector) {
+        const targets = collectSnappingScrollers(
+          targetSelector,
+          frameSelector,
+          pointX,
+          pointY,
+          elementSelector
+        );
         if (targets.length === 0) return null;
         const saved = targets.map(({ el, win, isRoot }) => {
           const entry = {
@@ -1138,6 +1220,86 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
           isHorizontal: m.isHorizontal,
         };
       },
+      getScrollElementTarget(targetSelector, frameSelector, axis, elementSelector, block, inline) {
+        if (!elementSelector) return null;
+        const elFound = queryDeep(elementSelector, frameSelector);
+        if (!elFound || !elFound.el) return null;
+        const scroller = detectScroller(targetSelector, frameSelector, elementSelector);
+        if (!scroller || !scroller.el) return null;
+
+        const { el: scEl, doc, win } = scroller;
+        const isRoot = isRootEl(scEl, doc);
+        const maxRangeX = Math.max(0, scEl.scrollWidth - scEl.clientWidth);
+        const maxRangeY = Math.max(0, scEl.scrollHeight - scEl.clientHeight);
+        const startX = isRoot ? win.scrollX : scEl.scrollLeft;
+        const startY = isRoot ? win.scrollY : scEl.scrollTop;
+
+        const elRect = elFound.el.getBoundingClientRect();
+        let portW;
+        let portH;
+        let elLeftInContent;
+        let elTopInContent;
+
+        if (isRoot) {
+          portW = scEl.clientWidth || win.innerWidth;
+          portH = scEl.clientHeight || win.innerHeight;
+          elLeftInContent = elRect.left + startX;
+          elTopInContent = elRect.top + startY;
+        } else {
+          const scRect = scEl.getBoundingClientRect();
+          const scCs = win.getComputedStyle(scEl);
+          const bLeft = parsePx(scCs.borderLeftWidth);
+          const bTop = parsePx(scCs.borderTopWidth);
+          portW = scEl.clientWidth;
+          portH = scEl.clientHeight;
+          elLeftInContent = elRect.left - (scRect.left + bLeft) + startX;
+          elTopInContent = elRect.top - (scRect.top + bTop) + startY;
+        }
+
+        const elCs = win.getComputedStyle(elFound.el);
+        const padCs = win.getComputedStyle(isRoot ? doc.documentElement : scEl);
+        const mTop = parsePx(elCs.scrollMarginTop) + parsePx(padCs.scrollPaddingTop);
+        const mBottom = parsePx(elCs.scrollMarginBottom) + parsePx(padCs.scrollPaddingBottom);
+        const mLeft = parsePx(elCs.scrollMarginLeft) + parsePx(padCs.scrollPaddingLeft);
+        const mRight = parsePx(elCs.scrollMarginRight) + parsePx(padCs.scrollPaddingRight);
+
+        const scrollVertical = axis !== "horizontal" && axis !== "inline";
+        const scrollHorizontal = axis !== "vertical" && axis !== "block";
+
+        const endY = scrollVertical
+          ? computeAlignedScrollOffset(
+              startY,
+              maxRangeY,
+              portH,
+              elTopInContent,
+              elRect.height,
+              block || "center",
+              mTop,
+              mBottom
+            )
+          : startY;
+        const endX = scrollHorizontal
+          ? computeAlignedScrollOffset(
+              startX,
+              maxRangeX,
+              portW,
+              elLeftInContent,
+              elRect.width,
+              inline || "center",
+              mLeft,
+              mRight
+            )
+          : startX;
+
+        return {
+          startX,
+          startY,
+          endX,
+          endY,
+          maxRangeX,
+          maxRangeY,
+        };
+      },
       setScrollPosition(targetSelector, frameSelector, axis, posPx) {
         const m = getScrollMetrics(targetSelector, frameSelector, axis);
         if (!m || m.maxRange === 0) return false;
@@ -1148,6 +1310,26 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         } else {
           if (m.isRoot) m.win.scrollTo({ top: clamped, behavior: "instant" });
           else m.el.scrollTo({ top: clamped, behavior: "instant" });
+        }
+        updateDocumentScrollbar();
+        return true;
+      },
+      setScrollOffsets(targetSelector, frameSelector, leftPx, topPx, elementSelector) {
+        const found = detectScroller(targetSelector, frameSelector, elementSelector);
+        if (!found || !found.el) return false;
+        const { el, doc, win } = found;
+        const isRoot = isRootEl(el, doc);
+        const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+        const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+        const left = Math.round(Math.max(0, Math.min(maxX, Number(leftPx) || 0)));
+        const top = Math.round(Math.max(0, Math.min(maxY, Number(topPx) || 0)));
+        if (isRoot) {
+          win.scrollTo({ left, top, behavior: "instant" });
+        } else if (typeof el.scrollTo === "function") {
+          el.scrollTo({ left, top, behavior: "instant" });
+        } else {
+          el.scrollLeft = left;
+          el.scrollTop = top;
         }
         updateDocumentScrollbar();
         return true;
