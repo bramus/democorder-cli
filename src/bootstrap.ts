@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { CURSOR_SHAPES, type PointerType } from "demorecorder-lib";
+import { CURSOR_SHAPES, type PointerType } from "democorder-lib";
 
 export interface InitialCursorState {
   x: number;
@@ -17,6 +17,7 @@ export interface BootstrapOptions {
   cursorEnabled: boolean;
   initialCursor: InitialCursorState;
   hideSelectors: string[];
+  baseSelectCss?: string;
   interceptAlert: boolean;
   alertOrigin: string;
   scrollbarTarget: boolean | string;
@@ -44,6 +45,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     const CURSOR_ENABLED = ${JSON.stringify(opts.cursorEnabled)};
     const INITIAL_CURSOR = ${JSON.stringify(opts.initialCursor)};
     const HIDE_CSS = ${JSON.stringify(hideCss)};
+    const BASE_SELECT_CSS = ${JSON.stringify(opts.baseSelectCss || "")};
     const INTERCEPT_ALERT = ${JSON.stringify(Boolean(opts.interceptAlert))};
     const ALERT_ORIGIN = ${JSON.stringify(opts.alertOrigin || "chrome.dev")};
     const SCROLLBAR_TARGET = ${JSON.stringify(opts.scrollbarTarget ?? false)};
@@ -191,6 +193,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         styleEl.id = "__record_styles";
         styleEl.textContent = [
           HIDE_CSS,
+          BASE_SELECT_CSS,
           "#__record_overlay {",
           "  all: initial !important;",
           "  position: fixed !important;",
@@ -926,14 +929,30 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         );
         return { ...rect, x: pt.x, y: pt.y };
       },
-      getSelectMeta(selector, frameSelector) {
+      getSelectMeta(selector, frameSelector, enforceBaseSelect = true) {
         const found = queryDeep(selector, frameSelector);
         if (!found || found.el.tagName !== "SELECT") return null;
         const sel = found.el;
+        if (enforceBaseSelect && found.doc !== document && found.doc.head) {
+          let frameStyle = found.doc.getElementById("__record_base_select_styles");
+          if (!frameStyle) {
+            frameStyle = found.doc.createElement("style");
+            frameStyle.id = "__record_base_select_styles";
+            frameStyle.textContent =
+              "@supports (appearance: base-select) { select, select::picker(select) { appearance: base-select !important; } }";
+            found.doc.head.appendChild(frameStyle);
+          }
+        }
         const cs = found.win.getComputedStyle(sel);
+        let pickerAppearance = "";
+        try {
+          pickerAppearance = found.win.getComputedStyle(sel, "::picker(select)").appearance || "";
+        } catch {}
         return {
           appearance: cs.appearance || "",
-          isBaseSelect: cs.appearance === "base-select",
+          pickerAppearance,
+          isBaseSelect:
+            cs.appearance === "base-select" && pickerAppearance === "base-select",
           multiple: Boolean(sel.multiple),
           size: Number(sel.size) || 0,
         };

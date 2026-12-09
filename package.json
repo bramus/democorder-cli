@@ -1,12 +1,12 @@
 {
-  "name": "demorecorder-recorder",
+  "name": "democorder-cli",
   "version": "0.1.0",
-  "description": "Headless Chrome CDP video recorder CLI for portable recording.json demo scripts.",
+  "description": "🌸 The Democorder CLI — Headless Chrome CDP video recorder for portable recording.json demo scripts.",
   "type": "module",
   "license": "Apache-2.0",
   "bin": {
-    "demorecorder-recorder": "./dist/index.js",
-    "demorecorder": "./dist/index.js"
+    "democorder": "./dist/index.js",
+    "democorder-cli": "./dist/index.js"
   },
   "files": [
     "dist",
@@ -21,7 +21,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "demorecorder-lib": "file:../demorecorder-lib",
+    "democorder-lib": "file:../democorder-lib",
     "sharp": "^0.35.6"
   },
   "devDependencies": {

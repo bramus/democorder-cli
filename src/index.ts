@@ -31,7 +31,8 @@ interface CliArgs {
 }
 
 function printUsage(): void {
-  console.log(`Usage: demorecorder-recorder [options] <recording.json> [more.json ...]
+  console.log(`🌸 The Democorder CLI
+Usage: democorder [options] <recording.json> [more.json ...]
 
 Records scripted, real-time 1x demo videos from portable recording.json files.
 Reads the target "url" field stored in each JSON file (auto-converting

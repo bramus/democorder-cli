@@ -10,6 +10,7 @@ import path from "node:path";
 import sharp from "sharp";
 import {
   assertValidRecordingConfig,
+  buildBaseSelectEnforcementCss,
   canonicalizeAction,
   convertSourceUrl,
   DEFAULT_DPR,
@@ -30,7 +31,7 @@ import {
   type PointerType,
   type RecordingConfig,
   type Waypoint,
-} from "demorecorder-lib";
+} from "democorder-lib";
 import { buildPageBootstrapScript, type InitialCursorState } from "./bootstrap.js";
 import { createCdpSession, launchChrome, sleep, type CdpSession } from "./cdp.js";
 import {
@@ -264,7 +265,7 @@ export async function recordJob(
     : [];
   const extraFlags = validateChromeFlags(config.chromeFlags);
 
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "demo-recorder-"));
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-"));
   const profileDir = path.join(tmpDir, "chrome-profile");
   await fsp.mkdir(profileDir, { recursive: true });
 
@@ -317,10 +318,13 @@ export async function recordJob(
         ? config.scrollbar.trim()
         : Boolean(config.scrollbar);
 
+    const baseSelectCss = buildBaseSelectEnforcementCss(config.steps);
+
     const bootstrapScript = buildPageBootstrapScript({
       cursorEnabled,
       initialCursor,
       hideSelectors,
+      baseSelectCss,
       interceptAlert: Boolean(config.interceptAlert),
       alertOrigin: config.alertOrigin || new URL(resolvedUrl).hostname || "demo",
       scrollbarTarget,
@@ -1162,11 +1166,13 @@ export async function recordJob(
         }
         const pt = await resolveStepPoint(s);
         const selMeta = await evalVal<{
+          appearance: string;
+          pickerAppearance: string;
           isBaseSelect: boolean;
           multiple: boolean;
           size: number;
         } | null>(
-          `window.__recordHelpers.getSelectMeta(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+          `window.__recordHelpers.getSelectMeta(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(s.enforceBaseSelect !== false)})`
         );
         const prevPointer = cursorMirror.type;
 

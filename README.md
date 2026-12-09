@@ -1,10 +1,10 @@
-# demorecorder-recorder
+# 🌸 The Democorder CLI (`democorder-cli`)
 
-Headless Chrome CDP video recorder CLI for portable `recording.json` files built with [demorecorder-studio](../demorecorder-studio) and [demorecorder-lib](../demorecorder-lib).
+Headless Chrome CDP video recorder CLI for portable `recording.json` files built with [The Democorder Studio](../democorder-studio) and [`democorder-lib`](../democorder-lib).
 
 ## Setup
 
-Make sure `../demorecorder-lib` is built first, then install and build:
+Make sure `../democorder-lib` is built first, then install and build:
 
 ```sh
 npm install
@@ -18,7 +18,7 @@ npm run build
 npm run record -- path/to/recording.json
 
 # Or via installed/linked binary
-npx demorecorder-recorder path/to/recording.json
+npx democorder path/to/recording.json
 ```
 
 ### Options
