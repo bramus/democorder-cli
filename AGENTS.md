@@ -1,0 +1,41 @@
+# AGENTS.md — `democorder-cli`
+
+Headless Chrome CDP video recorder CLI for portable `recording.json` files. Consumes the shared schema and helpers from `../democorder-lib` (`file:../democorder-lib`) and pairs with the visual editor in `../democorder-studio`.
+
+## Commands
+
+See `package.json` for scripts (note `prebuild` and `pretypecheck` automatically rebuild `../democorder-lib`):
+- `npm run build` — builds `democorder-lib`, compiles `src/` to `dist/`, and marks `dist/index.js` executable.
+- `npm run typecheck` — builds `democorder-lib` and runs `tsc --noEmit`.
+- `npm run record -- <args>` — runs `dist/index.js` (also exposed as `democorder` / `democorder-cli` bins). Use `--dry-run` to validate JSONs and URL resolution without launching Chrome.
+
+Requires a local Chrome/Chromium binary (auto-detected or `CHROME_BIN` / `--chrome`) and `ffmpeg` (`FFMPEG_BIN` / `--ffmpeg`), plus `sharp` (in `package.json`) for resizing and AVIF poster encoding.
+
+## Source Map
+
+- `src/index.ts` — CLI argument parser, usage text, job builder, and bounded-concurrency runner.
+- `src/recorder.ts` — Core recording orchestrator: JSON loading & validation, behind-the-scenes CodePen candidate probing (`resolveReachableTargetUrl`), CDP session setup, step execution loop, screencast frame capture & constant-FPS resampling, and temp-dir lifecycle.
+- `src/bootstrap.ts` — In-page script (`buildPageBootstrapScript`) injected via `Page.addScriptToEvaluateOnNewDocument` so the cursor/overlay and `window.__recordHelpers` survive cross-document navigations.
+- `src/cdp.ts` — Zero-dependency Chrome launcher (`findChrome`, `launchChrome`) and raw WebSocket CDP client (`createCdpSession`).
+- `src/encode.ts` — `ffmpeg` discovery, AV1 encoder detection, streaming frame piping for H.264 / AV1 MP4, and `sharp`-based AVIF poster output (`encodeMediaOutputs`).
+
+## Key Architectural Decisions & Invariants
+
+- **Direct CDP over WebSocket (`src/cdp.ts`):** Uses Node's built-in `WebSocket` and `child_process.spawn` directly — do not introduce Puppeteer/Playwright. Chrome remote debugging binds strictly to `127.0.0.1` with an ephemeral per-job profile in `os.tmpdir()` cleaned up in `finally`.
+- **Real-time screencast + CFR resampling (`src/recorder.ts`):** Captures real-time 1× frames via `Page.startScreencast` (driven by a subtle repaint heartbeat in `src/bootstrap.ts` so static/CSS-animated intervals still produce frames) and resamples timestamped raw frames onto a constant-FPS timeline before piping directly into `ffmpeg` stdin (`src/encode.ts`). Even output dimensions are enforced via `makeEven()` for video codec compatibility.
+- **Top-layer overlay promotion (`src/bootstrap.ts`):** The virtual cursor, click ripple ring, keycap HUD, and optional custom scrollbar live inside a `popover="manual"` overlay (`#__record_overlay`). `HTMLDialogElement.prototype.showModal`, `HTMLElement.prototype.showPopover`, and `toggle` events are hooked so the cursor stays promoted above modals, popovers, and `appearance: base-select` pickers.
+- **Behind-the-scenes CodePen candidate fallback (`src/recorder.ts`):** `loadRecordingJsonFile()` resolves ordered candidates via `convertSourceUrl()` from `democorder-lib`. `resolveReachableTargetUrl()` probes `<penId>.codepen.dev` first and falls back to `<secretHash>.codepen.dev` on 404/failure (for private CodePen 2.0 pens) while leaving the stored URL untouched.
+- **Step parity with Studio (`src/recorder.ts`):**
+  - `eval` (**Execute JavaScript**) awaits a 2-`requestAnimationFrame` paint settle after execution (matching legacy `beforeStartEval`, which `src/recorder.ts` still executes if present in un-migrated JSONs).
+  - `type` supports `$0` (`isFocusedElementSelector`) to type into the currently focused editable element (no-op if none).
+  - `clickEffect` is read globally from `config.clickEffect` (default `true`).
+  - `resize` tracks the element's live bottom-right handle on every animation tick and uses `ns-resize` for height-only resizes (`ew-resize` otherwise).
+  - `select` enforces `appearance: base-select` via `buildBaseSelectEnforcementCss()` from `democorder-lib` unless opted out.
+  - `drag` supports both mouse and touch input (`input: "touch"`), plus waypoint and circular paths.
+- **ESM `.js` extensions:** `tsconfig.json` uses `NodeNext`; keep `.js` extensions on all relative imports inside `src/`.
+
+## Security Rules
+
+- **No shell invocation:** Always launch Chrome and `ffmpeg` with `spawn` / `execFileSync` and `shell: false` (`src/cdp.ts`, `src/encode.ts`).
+- **Safe DOM in injected bootstrap (`src/bootstrap.ts`):** Build all injected overlay/alert DOM and SVG via `createElement` / `createElementNS` and `textContent` — never `innerHTML` / `outerHTML` / `insertAdjacentHTML`.
+- **Untrusted JSON hardening (`src/recorder.ts`):** Always pass parsed JSON through `stripUnsafeKeys()`, `assertValidRecordingConfig()`, and `validateChromeFlags()` from `democorder-lib`. Reject null bytes in user-supplied file/binary paths (`src/index.ts`, `src/cdp.ts`, `src/encode.ts`).
