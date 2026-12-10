@@ -11,6 +11,7 @@ import path from "node:path";
 import {
   extractRecordingStemFromUrl,
   isRemoteRecordingUrl,
+  isStepEnabled,
   validateRemoteRecordingUrl,
 } from "democorder-lib";
 import { findChrome } from "./cdp.js";
@@ -237,8 +238,13 @@ async function main(): Promise<void> {
         { urlOverride: args.urlOverride, baseUrl: args.baseUrl }
       );
       const outPaths = resolveJobOutputPaths(job, config);
+      const enabledStepsCount = config.steps.filter((s) => isStepEnabled(s)).length;
+      const stepCountLabel =
+        enabledStepsCount === config.steps.length
+          ? `${config.steps.length} steps`
+          : `${enabledStepsCount}/${config.steps.length} steps enabled`;
       console.log(
-        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${config.steps.length} steps) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
+        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${stepCountLabel}) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
       );
     }
     console.log("All recording sources are valid.");

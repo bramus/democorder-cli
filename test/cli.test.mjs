@@ -1,0 +1,217 @@
+/**
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import {
+  buildPathsInDir,
+  buildRemoteFetchUrl,
+  loadRecordingJsonFile,
+  resolveJobOutputPaths,
+} from "../dist/recorder.js";
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_BIN = path.resolve(__dirname, "../dist/index.js");
+
+const SAMPLE_RECORDING = {
+  name: "Scroll Snap Coverflow",
+  url: "https://codepen.io/bramus/pen/01839e40-85b0-751f-b738-ab96c6e018a7",
+  fps: 30,
+  viewport: { width: 960, height: 720 },
+  steps: [{ action: "wait", duration: 300 }],
+};
+
+describe("democorder-cli remote URL support", () => {
+  let server;
+  let baseUrl;
+  let tmpDir;
+
+  before(async () => {
+    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-cli-test-"));
+    server = http.createServer((req, res) => {
+      const url = new URL(req.url || "/", "http://127.0.0.1");
+      if (url.pathname === "/raw/coverflow.recording.json") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(SAMPLE_RECORDING));
+        return;
+      }
+      if (url.pathname === "/api/recording") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(SAMPLE_RECORDING));
+        return;
+      }
+      if (url.pathname === "/redirect-ok") {
+        res.writeHead(302, { Location: "/raw/coverflow.recording.json" });
+        res.end();
+        return;
+      }
+      if (url.pathname === "/redirect-loop") {
+        res.writeHead(302, { Location: "/redirect-loop" });
+        res.end();
+        return;
+      }
+      if (url.pathname === "/redirect-bad-proto") {
+        res.writeHead(302, { Location: "file:///etc/passwd" });
+        res.end();
+        return;
+      }
+      if (url.pathname === "/invalid-json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{ not valid json");
+        return;
+      }
+      if (url.pathname === "/polluted.json") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          `{"__proto__":{"polluted":true},"name":"Safe","url":"https://example.com/","steps":[{"action":"wait","duration":200}]}`
+        );
+        return;
+      }
+      if (url.pathname === "/huge.json") {
+        const payload = "x".repeat(2 * 1024 * 1024 + 64);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not found");
+    });
+
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  after(async () => {
+    await new Promise((resolve) => server?.close(() => resolve()));
+    if (tmpDir) {
+      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("busts GitHub Gist CDN cache only on gist.githubusercontent.com URLs without existing cache param", () => {
+    const gistUrl = new URL(
+      "https://gist.githubusercontent.com/bramus/abc123/raw/demo.recording.json"
+    );
+    assert.equal(
+      buildRemoteFetchUrl(gistUrl, 1700000000000),
+      "https://gist.githubusercontent.com/bramus/abc123/raw/demo.recording.json?_dc=1700000000000"
+    );
+
+    const preBusted = new URL(
+      "https://gist.githubusercontent.com/bramus/abc123/raw/demo.recording.json?v=42"
+    );
+    assert.equal(
+      buildRemoteFetchUrl(preBusted, 1700000000000),
+      "https://gist.githubusercontent.com/bramus/abc123/raw/demo.recording.json?v=42"
+    );
+
+    const genericUrl = new URL("https://example.com/demo.recording.json");
+    assert.equal(
+      buildRemoteFetchUrl(genericUrl, 1700000000000),
+      "https://example.com/demo.recording.json"
+    );
+  });
+
+  it("downloads, validates, and follows redirects for remote recording JSON URLs", async () => {
+    const direct = await loadRecordingJsonFile(`${baseUrl}/raw/coverflow.recording.json`);
+    assert.equal(direct.config.name, "Scroll Snap Coverflow");
+    assert.equal(
+      direct.resolvedUrl,
+      "https://01839e40-85b0-751f-b738-ab96c6e018a7.codepen.dev/?animations=run&type=embed"
+    );
+    assert.equal(direct.sourceUrl, `${baseUrl}/raw/coverflow.recording.json`);
+
+    const redirected = await loadRecordingJsonFile(`${baseUrl}/redirect-ok`);
+    assert.equal(redirected.config.name, "Scroll Snap Coverflow");
+    assert.equal(redirected.sourceUrl, `${baseUrl}/raw/coverflow.recording.json`);
+
+    const sanitized = await loadRecordingJsonFile(`${baseUrl}/polluted.json`);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(sanitized.config, "__proto__"), false);
+  });
+
+  it("rejects HTTP errors, invalid JSON, bad redirects, credentials, and oversized payloads", async () => {
+    await assert.rejects(
+      () => loadRecordingJsonFile(`${baseUrl}/missing.json`),
+      /HTTP 404/
+    );
+    await assert.rejects(
+      () => loadRecordingJsonFile(`${baseUrl}/invalid-json`),
+      /Invalid JSON/
+    );
+    await assert.rejects(
+      () => loadRecordingJsonFile(`${baseUrl}/redirect-loop`),
+      /Too many redirects/
+    );
+    await assert.rejects(
+      () => loadRecordingJsonFile(`${baseUrl}/redirect-bad-proto`),
+      /Unsupported recording URL protocol/
+    );
+    await assert.rejects(
+      () => loadRecordingJsonFile(`${baseUrl}/huge.json`),
+      /size limit/
+    );
+    await assert.rejects(
+      () => loadRecordingJsonFile("https://user:pass@example.com/demo.json"),
+      /embedded credentials/
+    );
+  });
+
+  it("derives traversal-safe output paths and config-based fallback stems", () => {
+    const paths = buildPathsInDir(tmpDir, "../../etc/passwd.recording.json");
+    assert.equal(path.dirname(paths.mp4Path), path.resolve(tmpDir));
+    assert.equal(path.basename(paths.mp4Path), "passwd.mp4");
+
+    const job = {
+      jsonPath: `${baseUrl}/api/recording?id=1`,
+      isRemoteUrl: true,
+      deriveStemFromConfig: true,
+      mp4Path: path.join(tmpDir, "recording.mp4"),
+      av1Path: path.join(tmpDir, "recording-av1.mp4"),
+      posterPath: path.join(tmpDir, "recording.avif"),
+      label: `${baseUrl}/api/recording?id=1`,
+    };
+    const resolved = resolveJobOutputPaths(job, SAMPLE_RECORDING);
+    assert.equal(path.basename(resolved.mp4Path), "scroll-snap-coverflow.mp4");
+    assert.equal(path.basename(resolved.av1Path), "scroll-snap-coverflow-av1.mp4");
+    assert.equal(path.basename(resolved.posterPath), "scroll-snap-coverflow.avif");
+  });
+
+  it("supports --dry-run on remote URLs and mixed local + URL inputs", async () => {
+    const localJson = path.join(tmpDir, "local-demo.recording.json");
+    await fsp.writeFile(localJson, JSON.stringify(SAMPLE_RECORDING), "utf8");
+
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        CLI_BIN,
+        "--dry-run",
+        "-o",
+        `${tmpDir}${path.sep}`,
+        `${baseUrl}/raw/coverflow.recording.json`,
+        `${baseUrl}/api/recording?id=42`,
+        localJson,
+      ],
+      { cwd: tmpDir }
+    );
+
+    assert.match(stdout, /Validating 3 recording source\(s\)/);
+    assert.match(stdout, /coverflow\.mp4/);
+    assert.match(stdout, /scroll-snap-coverflow\.mp4/);
+    assert.match(stdout, /local-demo\.mp4/);
+    assert.match(stdout, /All recording sources are valid/);
+  });
+});

@@ -21,6 +21,7 @@ import {
   extractRecordingStemFromUrl,
   isFocusedElementSelector,
   isRemoteRecordingUrl,
+  isStepEnabled,
   MAX_IMPORT_BYTES,
   normalizePointerType,
   parseCoordinate,
@@ -892,6 +893,7 @@ export async function recordJob(
     const defaultAxis = config.axis ?? "auto";
 
     for (const rawStep of config.steps) {
+      if (!isStepEnabled(rawStep)) continue;
       const action = canonicalizeAction(rawStep.action);
 
       if (action === "wait") {
