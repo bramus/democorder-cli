@@ -16,18 +16,20 @@ npm run build
 ## Usage
 
 ```sh
-# Using npm script
+# Using npm script (local file or remote URL)
 npm run record -- path/to/recording.json
+npm run record -- https://gist.githubusercontent.com/<user>/<gist-id>/raw/demo.recording.json
 
 # Or via installed/linked binary
 npx democorder path/to/recording.json
+npx democorder https://gist.githubusercontent.com/<user>/<gist-id>/raw/demo.recording.json
 ```
 
 ### Options
 
 | Flag | Description |
 | --- | --- |
-| `-o, --out <path>` | Output `.mp4` path (single input) or output directory (multiple inputs). Defaults to `<dir>/<stem>.mp4`. |
+| `-o, --out <path>` | Output `.mp4` path (single input) or output directory (multiple inputs). Defaults to `<dir>/<stem>.mp4` for local files or `./<stem>.mp4` for URLs. |
 | `-u, --url <url>` | Override `"url"` from `recording.json` (auto-converts CodePen 2.0 URLs to `*.codepen.dev`). |
 | `--base-url <origin>` | Origin to prepend when `recording.json` uses a relative `url` (e.g. `http://127.0.0.1:5173`). |
 | `--no-av1` | Skip companion `-av1.mp4` encode. |

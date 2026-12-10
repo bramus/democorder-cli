@@ -18,7 +18,10 @@ import {
   DEFAULT_HEIGHT,
   DEFAULT_WIDTH,
   EASINGS,
+  extractRecordingStemFromUrl,
   isFocusedElementSelector,
+  isRemoteRecordingUrl,
+  MAX_IMPORT_BYTES,
   normalizePointerType,
   parseCoordinate,
   parseKeySpec,
@@ -26,7 +29,9 @@ import {
   parsePercent,
   parseScrollTarget,
   stripUnsafeKeys,
+  suggestExportFilename,
   validateChromeFlags,
+  validateRemoteRecordingUrl,
   type DragStep,
   type EasingName,
   type PointerType,
@@ -144,10 +149,185 @@ function sampleWaypointDragPoint(
 
 export interface RecordJob {
   jsonPath: string;
+  isRemoteUrl?: boolean;
+  deriveStemFromConfig?: boolean;
   mp4Path: string;
   av1Path: string;
   posterPath: string;
   label: string;
+}
+
+const MAX_JSON_REDIRECTS = 5;
+const JSON_FETCH_TIMEOUT_MS = 15_000;
+
+/**
+ * Prepares the actual fetch URL for a remote recording JSON, automatically
+ * busting GitHub's CDN cache on `gist.githubusercontent.com` raw URLs when no
+ * cache-busting query param is already present.
+ */
+export function buildRemoteFetchUrl(url: URL, nowMs = Date.now()): string {
+  const copy = new URL(url.toString());
+  if (
+    copy.hostname.toLowerCase() === "gist.githubusercontent.com" &&
+    !copy.searchParams.has("_dc") &&
+    !copy.searchParams.has("t") &&
+    !copy.searchParams.has("v")
+  ) {
+    copy.searchParams.set("_dc", String(nowMs));
+  }
+  return copy.toString();
+}
+
+export function sanitizeOutputStem(rawStem: string): string {
+  const base = path.basename(rawStem.replace(/\\/g, "/"));
+  const stripped = base
+    .replace(/\.json$/i, "")
+    .replace(/\.recording$/i, "");
+  const safe = stripped
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .replace(/-+/g, "-")
+    .slice(0, 64);
+  return safe || "recording";
+}
+
+export function buildPathsInDir(
+  outDir: string,
+  rawStem: string
+): { mp4Path: string; av1Path: string; posterPath: string } {
+  const resolvedDir = path.resolve(outDir);
+  const safeStem = sanitizeOutputStem(rawStem);
+  const mp4Path = path.resolve(resolvedDir, `${safeStem}.mp4`);
+  const av1Path = path.resolve(resolvedDir, `${safeStem}-av1.mp4`);
+  const posterPath = path.resolve(resolvedDir, `${safeStem}.avif`);
+
+  const prefix = resolvedDir.endsWith(path.sep) ? resolvedDir : resolvedDir + path.sep;
+  if (
+    !mp4Path.startsWith(prefix) ||
+    !av1Path.startsWith(prefix) ||
+    !posterPath.startsWith(prefix)
+  ) {
+    throw new Error(`Derived output filename "${safeStem}" escapes target directory.`);
+  }
+  return { mp4Path, av1Path, posterPath };
+}
+
+export function resolveJobOutputPaths(
+  job: RecordJob,
+  config: RecordingConfig
+): { mp4Path: string; av1Path: string; posterPath: string } {
+  if (!job.deriveStemFromConfig) {
+    return {
+      mp4Path: job.mp4Path,
+      av1Path: job.av1Path,
+      posterPath: job.posterPath,
+    };
+  }
+  const suggested = suggestExportFilename(config.url, config.name);
+  return buildPathsInDir(path.dirname(job.mp4Path), suggested);
+}
+
+export async function fetchRecordingJsonFromUrl(
+  rawUrl: string
+): Promise<{ rawText: string; finalUrl: string; label: string }> {
+  let current = validateRemoteRecordingUrl(rawUrl);
+
+  for (let hop = 0; hop <= MAX_JSON_REDIRECTS; hop++) {
+    const fetchUrl = buildRemoteFetchUrl(current);
+    let res: Response;
+    try {
+      res = await fetch(fetchUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: AbortSignal.timeout(JSON_FETCH_TIMEOUT_MS),
+        headers: {
+          Accept: "application/json, text/plain;q=0.9, */*;q=0.1",
+          "Cache-Control": "no-cache",
+          "User-Agent": "TheDemocorderCLI/0.1",
+        },
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new Error(`Failed to download recording JSON from "${rawUrl}": ${reason}`);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      void res.body?.cancel().catch(() => {});
+      const loc = res.headers.get("location");
+      if (!loc) {
+        throw new Error(
+          `Remote server returned redirect (${res.status}) without Location header for "${rawUrl}".`
+        );
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(loc, current);
+      } catch {
+        throw new Error(`Invalid redirect Location "${loc}" while downloading "${rawUrl}".`);
+      }
+      current = validateRemoteRecordingUrl(nextUrl.toString());
+      continue;
+    }
+
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      throw new Error(
+        `Failed to download recording JSON from "${rawUrl}": HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}.`
+      );
+    }
+
+    const contentLength = Number(res.headers.get("content-length") || "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_IMPORT_BYTES) {
+      void res.body?.cancel().catch(() => {});
+      throw new Error(
+        `Remote recording JSON "${rawUrl}" exceeds the ${Math.round(MAX_IMPORT_BYTES / (1024 * 1024))} MB size limit.`
+      );
+    }
+
+    const reader = res.body?.getReader();
+    let rawText: string;
+    if (!reader) {
+      rawText = await res.text();
+      if (Buffer.byteLength(rawText, "utf8") > MAX_IMPORT_BYTES) {
+        throw new Error(
+          `Remote recording JSON "${rawUrl}" exceeds the ${Math.round(MAX_IMPORT_BYTES / (1024 * 1024))} MB size limit.`
+        );
+      }
+    } else {
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_IMPORT_BYTES) {
+            await reader.cancel().catch(() => {});
+            throw new Error(
+              `Remote recording JSON "${rawUrl}" exceeds the ${Math.round(MAX_IMPORT_BYTES / (1024 * 1024))} MB size limit.`
+            );
+          }
+          chunks.push(value);
+        }
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      rawText = new TextDecoder("utf-8").decode(merged);
+    }
+
+    const stem = extractRecordingStemFromUrl(current.toString());
+    return {
+      rawText,
+      finalUrl: current.toString(),
+      label: stem ? `${stem}.json` : current.toString(),
+    };
+  }
+
+  throw new Error(`Too many redirects while downloading "${rawUrl}".`);
 }
 
 export interface RecordRuntimeOptions {
@@ -236,13 +416,39 @@ export async function loadRecordingJsonFile(
   resolvedUrl: string;
   candidates: string[];
   urlNote?: string;
+  sourceUrl?: string;
 }> {
-  const rawText = await fsp.readFile(jsonPath, "utf8");
-  const parsed: unknown = JSON.parse(rawText);
+  let rawText: string;
+  let label: string;
+  let sourceUrl: string | undefined;
+
+  if (isRemoteRecordingUrl(jsonPath)) {
+    const fetched = await fetchRecordingJsonFromUrl(jsonPath);
+    rawText = fetched.rawText;
+    label = fetched.label;
+    sourceUrl = fetched.finalUrl;
+  } else {
+    rawText = await fsp.readFile(jsonPath, "utf8");
+    if (Buffer.byteLength(rawText, "utf8") > MAX_IMPORT_BYTES) {
+      throw new Error(
+        `Recording file "${path.basename(jsonPath)}" exceeds the ${Math.round(MAX_IMPORT_BYTES / (1024 * 1024))} MB size limit.`
+      );
+    }
+    label = path.basename(jsonPath);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in "${label}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
   const sanitized = stripUnsafeKeys(parsed);
 
   assertValidRecordingConfig(sanitized, {
-    label: path.basename(jsonPath),
+    label,
     requireUrl: !options.urlOverride,
     allowRelativeUrl: Boolean(options.baseUrl),
   });
@@ -253,7 +459,7 @@ export async function loadRecordingJsonFile(
     note: urlNote,
   } = resolveTargetUrl(sanitized.url, options.urlOverride, options.baseUrl);
 
-  return { config: sanitized, resolvedUrl, candidates, urlNote };
+  return { config: sanitized, resolvedUrl, candidates, urlNote, sourceUrl };
 }
 
 export async function recordJob(
@@ -264,6 +470,7 @@ export async function recordJob(
     urlOverride: options.urlOverride,
     baseUrl: options.baseUrl,
   });
+  const outPaths = resolveJobOutputPaths(job, config);
   const resolvedUrl = await resolveReachableTargetUrl(candidates);
 
   const fps =
@@ -1634,7 +1841,7 @@ export async function recordJob(
     const firstOutputBuf = frameSequence[0] || rawFrames[0].buf;
 
     if (options.keepFrames) {
-      const parsedOut = path.parse(job.mp4Path);
+      const parsedOut = path.parse(outPaths.mp4Path);
       const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
       await fsp.mkdir(framesDir, { recursive: true });
       const ext = screencastFormat === "png" ? "png" : "jpg";
@@ -1658,9 +1865,9 @@ export async function recordJob(
       frameSequence,
       posterSourceBuf: explicitPosterBuf || firstOutputBuf,
       tmpDir,
-      mp4Path: job.mp4Path,
-      av1Path: job.av1Path,
-      posterPath: job.posterPath,
+      mp4Path: outPaths.mp4Path,
+      av1Path: outPaths.av1Path,
+      posterPath: outPaths.posterPath,
     });
 
     const rawMeta = await sharp(rawFrames[0].buf).metadata();
@@ -1668,7 +1875,7 @@ export async function recordJob(
     const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
     const posterSummary =
       posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";
-    const relOut = path.relative(process.cwd(), job.mp4Path) || job.mp4Path;
+    const relOut = path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path;
     console.log(
       `  ✓ ${relOut} (${outputWidth}×${outputHeight} [raw ${rawMeta.width}×${rawMeta.height}], ${durationSec}s, ${totalOutputFrames}f [${rawFrames.length} raw], H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`
     );

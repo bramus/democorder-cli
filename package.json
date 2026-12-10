@@ -18,6 +18,7 @@
     "build": "tsc && chmod +x dist/index.js",
     "pretypecheck": "npm run build:lib",
     "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
     "record": "node ./dist/index.js"
   },
   "engines": {

@@ -8,11 +8,18 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import {
+  extractRecordingStemFromUrl,
+  isRemoteRecordingUrl,
+  validateRemoteRecordingUrl,
+} from "democorder-lib";
 import { findChrome } from "./cdp.js";
 import { detectAv1Encoder, findFfmpeg } from "./encode.js";
 import {
+  buildPathsInDir,
   loadRecordingJsonFile,
   recordJob,
+  resolveJobOutputPaths,
   type RecordJob,
 } from "./recorder.js";
 
@@ -32,9 +39,10 @@ interface CliArgs {
 
 function printUsage(): void {
   console.log(`🌸 The Democorder CLI — Reproducible web demo recordings
-Usage: democorder [options] <recording.json> [more.json ...]
+Usage: democorder [options] <recording.json | url> [more ...]
 
-Records scripted, real-time 1x demo videos from portable recording.json files.
+Records scripted, real-time 1x demo videos from portable recording.json files
+or remote http(s):// JSON URLs (such as GitHub Gist raw links).
 Reads the target "url" field stored in each JSON file (auto-converting
 CodePen 2.0 URLs to *.codepen.dev), runs the scripted interactions in headless
 Chrome via CDP, resamples frames onto a constant-frame-rate timeline, and
@@ -43,12 +51,13 @@ outputs H.264 .mp4, optional AV1 -av1.mp4, and an .avif poster image.
 Options:
   -o, --out <path>       Output .mp4 file path (single JSON) or output directory
                          (multiple JSONs, or path ending in /). Defaults to
-                         <dir-of-json>/<basename>.mp4.
+                         <dir-of-json>/<basename>.mp4 for local files, or
+                         ./<basename>.mp4 in the current directory for URLs.
   -u, --url <url>        Override the "url" field in recording.json
   --base-url <origin>    Base origin for relative URLs (e.g. http://127.0.0.1:3000)
   --no-av1               Skip generating companion -av1.mp4 video
   --no-poster            Skip generating companion .avif poster image
-  --dry-run              Validate JSON file(s) and resolved URLs without recording
+  --dry-run              Validate JSON source(s) and resolved URLs without recording
   --keep-frames          Keep captured frames next to output video (debug)
   --chrome <path>        Path to Chrome binary (defaults to CHROME_BIN or auto-detect)
   --ffmpeg <path>        Path to ffmpeg binary (defaults to FFMPEG_BIN or auto-detect)
@@ -142,10 +151,49 @@ function buildJobs(args: CliArgs): RecordJob[] {
       args.out!.endsWith("/") ||
       (fs.existsSync(args.out!) && fs.statSync(args.out!).isDirectory()));
 
+  if (args.out && args.out.includes("\0")) {
+    throw new Error("Output path contains invalid characters.");
+  }
+
   return args.files.map((rawFile) => {
     if (rawFile.includes("\0")) {
-      throw new Error("Input file path contains invalid characters.");
+      throw new Error("Input path contains invalid characters.");
     }
+
+    if (isRemoteRecordingUrl(rawFile)) {
+      const validated = validateRemoteRecordingUrl(rawFile);
+      const urlStem = extractRecordingStemFromUrl(validated.href);
+      const stem = urlStem ?? "recording";
+      const explicitSingleOut = Boolean(args.out) && !outIsDirectory;
+
+      let outPaths: { mp4Path: string; av1Path: string; posterPath: string };
+      if (explicitSingleOut) {
+        const resolvedOut = path.resolve(args.out!);
+        const mp4Path = resolvedOut.toLowerCase().endsWith(".mp4")
+          ? resolvedOut
+          : `${resolvedOut}.mp4`;
+        const parsedOut = path.parse(mp4Path);
+        outPaths = {
+          mp4Path,
+          av1Path: path.join(parsedOut.dir, `${parsedOut.name}-av1.mp4`),
+          posterPath: path.join(parsedOut.dir, `${parsedOut.name}.avif`),
+        };
+      } else {
+        const targetDir = args.out ? path.resolve(args.out) : process.cwd();
+        outPaths = buildPathsInDir(targetDir, stem);
+      }
+
+      return {
+        jsonPath: validated.href,
+        isRemoteUrl: true,
+        deriveStemFromConfig: !urlStem && !explicitSingleOut,
+        mp4Path: outPaths.mp4Path,
+        av1Path: outPaths.av1Path,
+        posterPath: outPaths.posterPath,
+        label: validated.href,
+      };
+    }
+
     const jsonPath = path.resolve(rawFile);
     if (!fs.existsSync(jsonPath) || !fs.statSync(jsonPath).isFile()) {
       throw new Error(`Recording config file not found: "${rawFile}".`);
@@ -156,11 +204,8 @@ function buildJobs(args: CliArgs): RecordJob[] {
 
     let mp4Path: string;
     if (args.out) {
-      if (args.out.includes("\0")) {
-        throw new Error("Output path contains invalid characters.");
-      }
       if (outIsDirectory) {
-        mp4Path = path.resolve(args.out, `${stem}.mp4`);
+        mp4Path = buildPathsInDir(args.out, stem).mp4Path;
       } else {
         const resolvedOut = path.resolve(args.out);
         mp4Path = resolvedOut.toLowerCase().endsWith(".mp4")
@@ -176,7 +221,7 @@ function buildJobs(args: CliArgs): RecordJob[] {
     const posterPath = path.join(parsedOut.dir, `${parsedOut.name}.avif`);
     const label = path.relative(process.cwd(), jsonPath) || parsedJson.base;
 
-    return { jsonPath, mp4Path, av1Path, posterPath, label };
+    return { jsonPath, isRemoteUrl: false, mp4Path, av1Path, posterPath, label };
   });
 }
 
@@ -185,17 +230,18 @@ async function main(): Promise<void> {
   const jobs = buildJobs(args);
 
   if (args.dryRun) {
-    console.log(`Validating ${jobs.length} recording file(s)...`);
+    console.log(`Validating ${jobs.length} recording source(s)...`);
     for (const job of jobs) {
       const { config, resolvedUrl, urlNote } = await loadRecordingJsonFile(
         job.jsonPath,
         { urlOverride: args.urlOverride, baseUrl: args.baseUrl }
       );
+      const outPaths = resolveJobOutputPaths(job, config);
       console.log(
-        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${config.steps.length} steps) → ${path.relative(process.cwd(), job.mp4Path) || job.mp4Path}`
+        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${config.steps.length} steps) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
       );
     }
-    console.log("All recording files are valid.");
+    console.log("All recording sources are valid.");
     process.exit(0);
   }
 
