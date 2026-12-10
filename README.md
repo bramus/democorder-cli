@@ -39,6 +39,8 @@ npx democorder https://gist.githubusercontent.com/<user>/<gist-id>/raw/demo.reco
 | `--chrome <path>` | Custom Chrome/Chromium binary (or `CHROME_BIN`). |
 | `--ffmpeg <path>` | Custom `ffmpeg` binary (or `FFMPEG_BIN`). |
 | `--concurrency <n>` | Parallel recordings when passing multiple JSON files (`1`–`8`). |
+| `--verbose` | Log each individual step and detailed progress milestones. |
+| `-q, --quiet` | Suppress progress output; show only final results and errors. |
 
 ## License
 

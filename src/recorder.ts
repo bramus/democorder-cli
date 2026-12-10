@@ -18,7 +18,10 @@ import {
   DEFAULT_HEIGHT,
   DEFAULT_WIDTH,
   EASINGS,
+  estimateStepDurationMs,
+  estimateTotalDurationMs,
   extractRecordingStemFromUrl,
+  formatDuration,
   isFocusedElementSelector,
   isRemoteRecordingUrl,
   isStepEnabled,
@@ -47,6 +50,11 @@ import {
   makeEven,
   type Av1Encoder,
 } from "./encode.js";
+import {
+  createNoopJobProgressReporter,
+  formatStepDescription,
+  type JobProgressReporter,
+} from "./progress.js";
 
 const INTERP_STEP_MS = 16;
 
@@ -340,6 +348,7 @@ export interface RecordRuntimeOptions {
   keepFrames: boolean;
   urlOverride?: string;
   baseUrl?: string;
+  progress?: JobProgressReporter;
 }
 
 export function resolveTargetUrl(
@@ -467,12 +476,39 @@ export async function recordJob(
   job: RecordJob,
   options: RecordRuntimeOptions
 ): Promise<void> {
-  const { config, candidates, urlNote } = await loadRecordingJsonFile(job.jsonPath, {
-    urlOverride: options.urlOverride,
-    baseUrl: options.baseUrl,
-  });
-  const outPaths = resolveJobOutputPaths(job, config);
-  const resolvedUrl = await resolveReachableTargetUrl(candidates);
+  const jobStartMs = performance.now();
+  const progress = options.progress ?? createNoopJobProgressReporter();
+
+  let config: RecordingConfig;
+  let candidates: string[];
+  let urlNote: string | undefined;
+  let outPaths: { mp4Path: string; av1Path: string; posterPath: string };
+  let resolvedUrl: string;
+
+  try {
+    progress.onStart(
+      job.isRemoteUrl ? `Downloading ${job.label}...` : `Loading ${job.label}...`
+    );
+    const loaded = await loadRecordingJsonFile(job.jsonPath, {
+      urlOverride: options.urlOverride,
+      baseUrl: options.baseUrl,
+    });
+    config = loaded.config;
+    candidates = loaded.candidates;
+    urlNote = loaded.urlNote;
+    outPaths = resolveJobOutputPaths(job, config);
+
+    if (candidates.length > 1) {
+      progress.onLoadUpdate("Resolving target URL...");
+    }
+    resolvedUrl = await resolveReachableTargetUrl(candidates);
+    if (candidates.length > 1 && resolvedUrl !== candidates[0]) {
+      progress.onInfo(`Target URL fallback: ${resolvedUrl}`);
+    }
+  } catch (err) {
+    progress.failPhase();
+    throw err;
+  }
 
   const fps =
     typeof config.fps === "number" && Number.isFinite(config.fps) && config.fps > 0
@@ -519,20 +555,35 @@ export async function recordJob(
     ? config.hide.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
     : [];
   const extraFlags = validateChromeFlags(config.chromeFlags);
+  const enabledSteps = config.steps.filter((s) => isStepEnabled(s));
+  const totalEstimatedMs = estimateTotalDurationMs(config);
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-"));
   const profileDir = path.join(tmpDir, "chrome-profile");
   await fsp.mkdir(profileDir, { recursive: true });
 
-  console.log(
-    `\n▶ Recording ${job.label} (${viewportWidth}×${viewportHeight} @ ${fps}fps, DPR ${dpr})`
-  );
-  console.log(`  URL: ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""}`);
+  progress.onJobReady({
+    label: job.label,
+    name: config.name,
+    resolvedUrl,
+    urlNote,
+    viewportWidth,
+    viewportHeight,
+    outputWidth,
+    outputHeight,
+    fps,
+    dpr,
+    enabledStepsCount: enabledSteps.length,
+    totalStepsCount: config.steps.length,
+    estimatedDurationMs: totalEstimatedMs,
+    outPath: outPaths.mp4Path,
+  });
 
   let chrome: ChildProcess | null = null;
   let cdp: CdpSession | null = null;
 
   try {
+    progress.startPhase("launch", "Launching headless Chrome...");
     const launchFlags = [...extraFlags];
     if (!launchFlags.some((f) => f.startsWith("--force-color-profile="))) {
       launchFlags.push("--force-color-profile=srgb");
@@ -588,7 +639,9 @@ export async function recordJob(
     await send("Page.addScriptToEvaluateOnNewDocument", {
       source: bootstrapScript,
     });
+    progress.completePhase("launch", "Chrome ready");
 
+    progress.startPhase("prepare", "Loading page...");
     const loadPromise = once("Page.loadEventFired", 30000);
     await send("Page.navigate", { url: resolvedUrl });
     await loadPromise;
@@ -615,23 +668,33 @@ export async function recordJob(
       return res.result?.value as T;
     };
 
+    progress.updatePhase(
+      "prepare",
+      config.waitFor ? `Waiting for "${config.waitFor}"...` : "Waiting for page ready..."
+    );
     await evalVal(
       `window.__recordHelpers.waitReady(${JSON.stringify(config.waitFor ?? null)})`,
       true
     );
-    await sleep(
+    const waitBeforeStartMs =
       typeof config.waitBeforeStart === "number" && Number.isFinite(config.waitBeforeStart)
         ? config.waitBeforeStart
-        : 300
-    );
+        : 300;
+    if (waitBeforeStartMs > 0) {
+      progress.updatePhase("prepare", `Settling before start (${waitBeforeStartMs}ms)...`);
+      await sleep(waitBeforeStartMs);
+    }
 
     if (typeof config.beforeStartEval === "string" && config.beforeStartEval.trim()) {
+      progress.updatePhase("prepare", "Running beforeStartEval...");
       await evalVal(config.beforeStartEval, true);
       await evalVal(
         "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
         true
       ).catch(() => {});
     }
+
+    progress.updatePhase("prepare", "Starting screencast...");
 
     const screencastFormat = config.screencastFormat === "png" ? "png" : "jpeg";
     const screencastQuality =
@@ -669,6 +732,7 @@ export async function recordJob(
           t = rawFrames[rawFrames.length - 1].t;
         }
         rawFrames.push({ t, buf });
+        progress.onRecordingTick(t * 1000, rawFrames.length);
       }
     });
 
@@ -712,6 +776,7 @@ export async function recordJob(
     rawFrames.push({ t: 0, buf: initialFrameBuf });
     recordingActive = true;
     await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
+    progress.completePhase("prepare", "Page ready");
 
     const cursorMirror: InitialCursorState = { ...initialCursor };
     let explicitPosterBuf: Buffer | null = null;
@@ -891,10 +956,37 @@ export async function recordJob(
 
     const defaultScroller = config.scroller ?? null;
     const defaultAxis = config.axis ?? "auto";
+    const stepWord = enabledSteps.length === 1 ? "step" : "steps";
+    const estSuffix = totalEstimatedMs > 0 ? ` (~${formatDuration(totalEstimatedMs)})` : "";
+    progress.startPhase(
+      "record",
+      `Recording ${enabledSteps.length} ${stepWord}${estSuffix}...`
+    );
 
-    for (const rawStep of config.steps) {
-      if (!isStepEnabled(rawStep)) continue;
+    let completedEstimatedMs = 0;
+    for (let stepIdx = 0; stepIdx < enabledSteps.length; stepIdx++) {
+      const rawStep = enabledSteps[stepIdx];
       const action = canonicalizeAction(rawStep.action);
+      const stepDesc = formatStepDescription(rawStep);
+      const stepEstMs = estimateStepDurationMs(rawStep);
+      const stepInfo = {
+        index: stepIdx + 1,
+        total: enabledSteps.length,
+        action: stepDesc.action,
+        actionLabel: stepDesc.actionLabel,
+        summary: stepDesc.summary,
+        estimatedMs: stepEstMs,
+        completedEstimatedMs,
+        totalEstimatedMs,
+        recordingElapsedMs: Math.max(0, performance.now() - tStartPerf),
+        rawFrames: rawFrames.length,
+      };
+      const stepWallStart = performance.now();
+      const finishStep = () => {
+        completedEstimatedMs += stepEstMs;
+        progress.onStepEnd(stepInfo, performance.now() - stepWallStart);
+      };
+      progress.onStepStart(stepInfo);
 
       if (action === "wait") {
         const s = rawStep as { duration?: number };
@@ -1224,6 +1316,7 @@ export async function recordJob(
         const trimmedSelector = typeof s.selector === "string" ? s.selector.trim() : "";
         const useFocused = isFocusedElementSelector(trimmedSelector);
         if (!trimmedSelector) {
+          finishStep();
           continue;
         }
 
@@ -1235,6 +1328,7 @@ export async function recordJob(
             "window.__recordHelpers.hasEditableFocus()"
           );
           if (!hasFocus) {
+            finishStep();
             continue;
           }
           if (s.clear) {
@@ -1812,6 +1906,7 @@ export async function recordJob(
           await sleep(s.duration);
         }
       }
+      finishStep();
     }
 
     await sleep(80);
@@ -1826,6 +1921,12 @@ export async function recordJob(
     chrome.kill("SIGTERM");
 
     const totalOutputFrames = Math.max(1, Math.round(totalDurationSec * fps));
+    const durationSec = (totalOutputFrames / fps).toFixed(1);
+    progress.completePhase(
+      "record",
+      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${totalOutputFrames} frames, ${rawFrames.length} raw)`
+    );
+
     const frameSequence: Buffer[] = new Array(totalOutputFrames);
     let srcIdx = 0;
 
@@ -1845,14 +1946,28 @@ export async function recordJob(
     if (options.keepFrames) {
       const parsedOut = path.parse(outPaths.mp4Path);
       const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
+      const relFramesDir = path.relative(process.cwd(), framesDir) || framesDir;
+      progress.startPhase("saveFrames", `Saving ${frameSequence.length} frames...`);
       await fsp.mkdir(framesDir, { recursive: true });
       const ext = screencastFormat === "png" ? "png" : "jpg";
+      const reportStep = Math.max(1, Math.floor(frameSequence.length / 20));
       for (let k = 0; k < frameSequence.length; k++) {
         await fsp.writeFile(
           path.join(framesDir, `frame_${String(k).padStart(4, "0")}.${ext}`),
           frameSequence[k]
         );
+        if ((k + 1) % reportStep === 0 || k + 1 === frameSequence.length) {
+          progress.updatePhase(
+            "saveFrames",
+            `Saving frames (${k + 1}/${frameSequence.length})`,
+            { progress: (k + 1) / frameSequence.length }
+          );
+        }
       }
+      progress.completePhase(
+        "saveFrames",
+        `Saved ${frameSequence.length} frames → ${relFramesDir}/`
+      );
     }
 
     const { mp4Size, av1Size, posterSize } = await encodeMediaOutputs({
@@ -1870,17 +1985,23 @@ export async function recordJob(
       mp4Path: outPaths.mp4Path,
       av1Path: outPaths.av1Path,
       posterPath: outPaths.posterPath,
+      onStageStart: (stage, msg) => progress.startPhase(stage, msg),
+      onEncodeProgress: (info) => progress.onEncodeProgress(info),
+      onStageComplete: (stage, summary) => progress.completePhase(stage, summary),
     });
 
     const rawMeta = await sharp(rawFrames[0].buf).metadata();
-    const durationSec = (totalOutputFrames / fps).toFixed(1);
     const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
     const posterSummary =
       posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";
     const relOut = path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path;
-    console.log(
-      `  ✓ ${relOut} (${outputWidth}×${outputHeight} [raw ${rawMeta.width}×${rawMeta.height}], ${durationSec}s, ${totalOutputFrames}f [${rawFrames.length} raw], H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`
+    progress.onComplete(
+      `${relOut} (${outputWidth}×${outputHeight} [raw ${rawMeta.width}×${rawMeta.height}], ${durationSec}s, ${totalOutputFrames}f [${rawFrames.length} raw], H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`,
+      performance.now() - jobStartMs
     );
+  } catch (err) {
+    progress.failPhase();
+    throw err;
   } finally {
     if (cdp?.ws && cdp.ws.readyState === WebSocket.OPEN) {
       cdp.ws.close();

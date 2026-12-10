@@ -9,6 +9,10 @@ import path from "node:path";
 import type { Writable } from "node:stream";
 import sharp from "sharp";
 import { sleep } from "./cdp.js";
+import {
+  createFfmpegProgressParser,
+  type EncodeProgressInfo,
+} from "./progress.js";
 
 export type Av1Encoder = "libsvtav1" | "libaom-av1" | null;
 
@@ -121,11 +125,42 @@ async function encodePipedFramesToFfmpeg(opts: {
   ffmpegBin: string;
   ffmpegArgs: string[];
   frameSequence: Buffer[];
+  codec: "h264" | "av1";
   label: string;
+  onProgress?: (info: EncodeProgressInfo) => void;
 }): Promise<void> {
   const ffmpeg = spawn(opts.ffmpegBin, opts.ffmpegArgs, {
-    stdio: ["pipe", "ignore", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     shell: false,
+  });
+
+  const totalFrames = opts.frameSequence.length;
+  let pipedFrames = 0;
+  let encodedFrames = 0;
+  let speed: string | null = null;
+  let finalizing = false;
+
+  const emitProgress = () => {
+    opts.onProgress?.({
+      codec: opts.codec,
+      encoderLabel: opts.label,
+      pipedFrames,
+      encodedFrames,
+      totalFrames,
+      speed,
+      finalizing,
+    });
+  };
+
+  const progressParser = createFfmpegProgressParser(totalFrames, (update) => {
+    encodedFrames = Math.max(encodedFrames, update.encodedFrames);
+    if (update.speed !== null) {
+      speed = update.speed;
+    }
+    if (update.finalizing) {
+      finalizing = true;
+    }
+    emitProgress();
   });
 
   let ffmpegStderr = "";
@@ -149,19 +184,35 @@ async function encodePipedFramesToFfmpeg(opts: {
   ffmpeg.stdin.on("error", (err) => {
     ffmpegStdinError = err;
   });
+  ffmpeg.stdout.on("data", (chunk: Buffer) => {
+    progressParser.push(chunk.toString("utf8"));
+  });
   ffmpeg.stderr.on("data", (chunk: Buffer) => {
     ffmpegStderr += chunk.toString();
   });
 
+  emitProgress();
+
   try {
-    for (let k = 0; k < opts.frameSequence.length; k++) {
+    const bufferReportStep = Math.max(1, Math.floor(totalFrames / 20));
+    for (let k = 0; k < totalFrames; k++) {
       if (ffmpegSpawnError) throw ffmpegSpawnError;
       if (ffmpegStdinError) throw ffmpegStdinError;
       await writeStreamChunk(ffmpeg.stdin, opts.frameSequence[k]);
+      pipedFrames = k + 1;
+      if (
+        encodedFrames === 0 &&
+        (pipedFrames === 1 ||
+          pipedFrames === totalFrames ||
+          pipedFrames % bufferReportStep === 0)
+      ) {
+        emitProgress();
+      }
     }
 
     ffmpeg.stdin.end();
     const { code: ffmpegExit, signal: ffmpegSignal } = await ffmpegExitPromise;
+    progressParser.flush();
     if (ffmpegStdinError) {
       throw ffmpegStdinError;
     }
@@ -201,6 +252,9 @@ export interface EncodeMediaOptions {
   mp4Path: string;
   av1Path: string;
   posterPath: string;
+  onStageStart?: (stage: "encodeH264" | "encodeAv1" | "poster", message: string) => void;
+  onEncodeProgress?: (info: EncodeProgressInfo) => void;
+  onStageComplete?: (stage: "encodeH264" | "encodeAv1" | "poster", summary: string) => void;
 }
 
 export interface EncodeMediaResult {
@@ -216,6 +270,9 @@ export async function encodeMediaOutputs(
     "-y",
     "-v",
     "error",
+    "-nostats",
+    "-progress",
+    "pipe:1",
     "-f",
     "image2pipe",
     "-framerate",
@@ -272,19 +329,27 @@ export async function encodeMediaOutputs(
     tmpMp4Path,
   ];
 
+  const totalFrames = opts.frameSequence.length;
+  opts.onStageStart?.("encodeH264", `Encoding H.264 (${totalFrames} frames)...`);
+
   await encodePipedFramesToFfmpeg({
     ffmpegBin: opts.ffmpegBin,
     ffmpegArgs,
     frameSequence: opts.frameSequence,
+    codec: "h264",
     label: "H.264",
+    onProgress: opts.onEncodeProgress,
   });
 
   await fsp.mkdir(path.dirname(opts.mp4Path), { recursive: true });
   await fsp.copyFile(tmpMp4Path, opts.mp4Path);
   const mp4Size = (await fsp.stat(opts.mp4Path)).size;
+  opts.onStageComplete?.("encodeH264", `Encoded H.264 · ${formatBytes(mp4Size)}`);
 
   let av1Size: number | null = null;
   if (opts.encodeAv1 && opts.av1Encoder) {
+    const av1Label = `AV1 (${opts.av1Encoder})`;
+    opts.onStageStart?.("encodeAv1", `Encoding AV1 (${opts.av1Encoder}, ${totalFrames} frames)...`);
     const tmpAv1Path = path.join(opts.tmpDir, "output-av1.mp4");
     const av1Args =
       opts.av1Encoder === "libsvtav1"
@@ -331,20 +396,25 @@ export async function encodeMediaOutputs(
       ffmpegBin: opts.ffmpegBin,
       ffmpegArgs: av1Args,
       frameSequence: opts.frameSequence,
-      label: "AV1",
+      codec: "av1",
+      label: av1Label,
+      onProgress: opts.onEncodeProgress,
     });
     await fsp.copyFile(tmpAv1Path, opts.av1Path);
     av1Size = (await fsp.stat(opts.av1Path)).size;
+    opts.onStageComplete?.("encodeAv1", `Encoded ${av1Label} · ${formatBytes(av1Size)}`);
   }
 
   let posterSize: number | null = null;
   if (opts.generatePoster && opts.posterSourceBuf) {
+    opts.onStageStart?.("poster", "Generating AVIF poster...");
     const avifBuf = await sharp(opts.posterSourceBuf)
       .resize(opts.outputWidth, opts.outputHeight, { kernel: sharp.kernel.lanczos3 })
       .avif({ quality: 45, effort: 8, chromaSubsampling: "4:2:0" })
       .toBuffer();
     await fsp.writeFile(opts.posterPath, avifBuf);
     posterSize = avifBuf.byteLength;
+    opts.onStageComplete?.("poster", `Generated AVIF poster · ${formatBytes(posterSize)}`);
   }
 
   return { mp4Size, av1Size, posterSize };

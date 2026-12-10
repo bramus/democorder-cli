@@ -212,6 +212,13 @@ describe("democorder-cli remote URL support", () => {
     assert.match(stdout, /coverflow\.mp4/);
     assert.match(stdout, /scroll-snap-coverflow\.mp4/);
     assert.match(stdout, /local-demo\.mp4/);
+    assert.match(stdout, /~300ms/);
     assert.match(stdout, /All recording sources are valid/);
+  });
+
+  it("documents --verbose and --quiet flags in --help output", async () => {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
+    assert.match(stdout, /--verbose/);
+    assert.match(stdout, /-q, --quiet/);
   });
 });

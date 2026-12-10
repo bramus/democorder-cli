@@ -9,13 +9,21 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  estimateTotalDurationMs,
   extractRecordingStemFromUrl,
+  formatDuration,
   isRemoteRecordingUrl,
   isStepEnabled,
   validateRemoteRecordingUrl,
 } from "democorder-lib";
 import { findChrome } from "./cdp.js";
 import { detectAv1Encoder, findFfmpeg } from "./encode.js";
+import {
+  formatElapsed,
+  ProgressManager,
+  sanitizeTerminalText,
+  type ProgressVerbosity,
+} from "./progress.js";
 import {
   buildPathsInDir,
   loadRecordingJsonFile,
@@ -36,6 +44,7 @@ interface CliArgs {
   chromePath?: string;
   ffmpegPath?: string;
   concurrency: number;
+  verbosity: ProgressVerbosity;
 }
 
 function printUsage(): void {
@@ -63,6 +72,8 @@ Options:
   --chrome <path>        Path to Chrome binary (defaults to CHROME_BIN or auto-detect)
   --ffmpeg <path>        Path to ffmpeg binary (defaults to FFMPEG_BIN or auto-detect)
   --concurrency <n>      Parallel recordings for multiple files (1–8, default: 1)
+  --verbose              Log each individual step and detailed progress milestones
+  -q, --quiet            Suppress progress output; show only final results and errors
   -h, --help             Show this help message`);
 }
 
@@ -74,6 +85,7 @@ function parseCliArgs(argv: string[]): CliArgs {
     dryRun: false,
     keepFrames: false,
     concurrency: 1,
+    verbosity: "normal",
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -129,6 +141,10 @@ function parseCliArgs(argv: string[]): CliArgs {
         throw new Error("Invalid --concurrency value: expected integer 1–8.");
       }
       args.concurrency = val;
+    } else if (arg === "--verbose") {
+      args.verbosity = "verbose";
+    } else if (arg === "-q" || arg === "--quiet") {
+      args.verbosity = "quiet";
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -239,12 +255,14 @@ async function main(): Promise<void> {
       );
       const outPaths = resolveJobOutputPaths(job, config);
       const enabledStepsCount = config.steps.filter((s) => isStepEnabled(s)).length;
+      const estMs = estimateTotalDurationMs(config);
+      const estSuffix = estMs > 0 ? `, ~${formatDuration(estMs)}` : "";
       const stepCountLabel =
         enabledStepsCount === config.steps.length
-          ? `${config.steps.length} steps`
-          : `${enabledStepsCount}/${config.steps.length} steps enabled`;
+          ? `${config.steps.length} steps${estSuffix}`
+          : `${enabledStepsCount}/${config.steps.length} steps enabled${estSuffix}`;
       console.log(
-        `  ✓ ${job.label} → ${resolvedUrl}${urlNote ? ` (${urlNote})` : ""} (${stepCountLabel}) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
+        `  ✓ ${sanitizeTerminalText(job.label)} → ${sanitizeTerminalText(resolvedUrl)}${urlNote ? ` (${sanitizeTerminalText(urlNote)})` : ""} (${stepCountLabel}) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
       );
     }
     console.log("All recording sources are valid.");
@@ -256,15 +274,31 @@ async function main(): Promise<void> {
   const av1Encoder = args.encodeAv1 ? detectAv1Encoder(ffmpegBin) : null;
   const workerCount = Math.min(args.concurrency, jobs.length);
 
-  console.log(`Chrome: ${chromeBin}`);
-  console.log(`ffmpeg: ${ffmpegBin}${av1Encoder ? ` (AV1: ${av1Encoder})` : ""}`);
+  if (args.verbosity !== "quiet") {
+    const av1Info = !args.encodeAv1
+      ? ""
+      : av1Encoder
+        ? ` (AV1: ${av1Encoder})`
+        : " (AV1: unavailable)";
+    console.log(`Chrome: ${chromeBin}`);
+    console.log(`ffmpeg: ${ffmpegBin}${av1Info}`);
+  }
+
+  const batchStartMs = performance.now();
+  const progressManager = new ProgressManager({
+    totalJobs: jobs.length,
+    workerCount,
+    verbosity: args.verbosity,
+  });
 
   let cursorIdx = 0;
   const failures: Array<{ label: string; error: string }> = [];
 
   const runWorker = async () => {
     while (cursorIdx < jobs.length) {
-      const job = jobs[cursorIdx++];
+      const idx = cursorIdx++;
+      const job = jobs[idx];
+      const jobProgress = progressManager.createJobReporter(idx + 1, job.label);
       try {
         await recordJob(job, {
           chromeBin,
@@ -275,20 +309,25 @@ async function main(): Promise<void> {
           keepFrames: args.keepFrames,
           urlOverride: args.urlOverride,
           baseUrl: args.baseUrl,
+          progress: jobProgress,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        console.error(`  ✗ Failed recording ${job.label}: ${message}`);
+        jobProgress.onFail(message);
         failures.push({ label: job.label, error: message });
       }
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  } finally {
+    progressManager.dispose();
+  }
 
   if (jobs.length > 1) {
     console.log(
-      `\nFinished: ${jobs.length - failures.length}/${jobs.length} recording(s) succeeded.`
+      `\nFinished: ${jobs.length - failures.length}/${jobs.length} recording(s) succeeded in ${formatElapsed(performance.now() - batchStartMs)}.`
     );
   }
   if (failures.length > 0) {

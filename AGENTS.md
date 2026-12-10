@@ -18,7 +18,8 @@ Requires a local Chrome/Chromium binary (auto-detected or `CHROME_BIN` / `--chro
 - `src/recorder.ts` — Core recording orchestrator: JSON loading & validation, behind-the-scenes CodePen candidate probing (`resolveReachableTargetUrl`), CDP session setup, step execution loop, screencast frame capture & constant-FPS resampling, and temp-dir lifecycle.
 - `src/bootstrap.ts` — In-page script (`buildPageBootstrapScript`) injected via `Page.addScriptToEvaluateOnNewDocument` so the cursor/overlay and `window.__recordHelpers` survive cross-document navigations.
 - `src/cdp.ts` — Zero-dependency Chrome launcher (`findChrome`, `launchChrome`) and raw WebSocket CDP client (`createCdpSession`).
-- `src/encode.ts` — `ffmpeg` discovery, AV1 encoder detection, streaming frame piping for H.264 / AV1 MP4, and `sharp`-based AVIF poster output (`encodeMediaOutputs`).
+- `src/encode.ts` — `ffmpeg` discovery, AV1 encoder detection, streaming frame piping for H.264 / AV1 MP4 with live `-progress pipe:1` parsing, and `sharp`-based AVIF poster output (`encodeMediaOutputs`).
+- `src/progress.ts` — Zero-dependency terminal progress reporter (`ProgressManager`, `createFfmpegProgressParser`, `sanitizeTerminalText`) supporting animated TTY phase/step/encode progress (single-job and concurrent multi-line dashboard) plus clean plain-text milestones for non-TTY/CI.
 
 ## Key Architectural Decisions & Invariants
 
