@@ -1595,6 +1595,10 @@ export async function recordJob(
           throw new Error('Step action "eval" requires a string "expression".');
         }
         await evalVal(s.expression, Boolean(s.awaitPromise));
+        await evalVal(
+          "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+          true
+        ).catch(() => {});
         if (s.duration && s.duration > 0) {
           await sleep(s.duration);
         }
