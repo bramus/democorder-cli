@@ -1,4 +1,4 @@
-# AGENTS.md — `democorder-cli`
+# AGENTS.md — `democorder`
 
 Headless Chrome CDP video recorder CLI for portable `recording.json` files. Consumes the shared schema and helpers from `../democorder-lib` (`file:../democorder-lib`) and pairs with the visual editor in `../democorder-studio`.
 
@@ -8,7 +8,7 @@ See `package.json` for scripts (note `prebuild` and `pretypecheck` automatically
 - `npm run build` — builds `democorder-lib`, compiles `src/` to `dist/`, and marks `dist/index.js` executable.
 - `npm run typecheck` — builds `democorder-lib` and runs `tsc --noEmit`.
 - `npm test` — builds and runs `node --test test/*.test.mjs`.
-- `npm run record -- <args>` — runs `dist/index.js` (also exposed as `democorder` / `democorder-cli` bins). Accepts local `recording.json` files or remote `http(s)://` JSON URLs (auto-busting GitHub Gist raw CDN cache). Use `--dry-run` to validate JSONs and URL resolution without launching Chrome.
+- `npm run record -- <args>` — runs `dist/index.js` (also exposed as the `democorder` bin). Accepts local `recording.json` files or remote `http(s)://` JSON URLs (auto-busting GitHub Gist raw CDN cache). Use `--dry-run` to validate JSONs and URL resolution without launching Chrome.
 
 Requires a local Chrome/Chromium binary (auto-detected or `CHROME_BIN` / `--chrome`) and `ffmpeg` (`FFMPEG_BIN` / `--ffmpeg`), plus `sharp` (in `package.json`) for resizing and AVIF poster encoding.
 

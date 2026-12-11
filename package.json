@@ -1,12 +1,11 @@
 {
-  "name": "democorder-cli",
+  "name": "democorder",
   "version": "0.1.0",
   "description": "🌸 The Democorder CLI — Reproducible web demo recordings via headless Chrome CDP.",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "democorder": "./dist/index.js",
-    "democorder-cli": "./dist/index.js"
+    "democorder": "./dist/index.js"
   },
   "files": [
     "dist",

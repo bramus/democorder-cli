@@ -1,5 +1,5 @@
 /**
- * Zero-dependency terminal progress reporting for democorder-cli.
+ * Zero-dependency terminal progress reporting for democorder.
  * Supports animated TTY progress (single-job phase breakdown and multi-worker
  * live status lines) as well as clean plain-text milestones for non-TTY/CI.
  */

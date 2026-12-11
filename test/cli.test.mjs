@@ -26,13 +26,13 @@ const SAMPLE_RECORDING = {
   steps: [{ action: "wait", duration: 300 }],
 };
 
-describe("democorder-cli remote URL support", () => {
+describe("democorder remote URL support", () => {
   let server;
   let baseUrl;
   let tmpDir;
 
   before(async () => {
-    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-cli-test-"));
+    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-test-"));
     server = http.createServer((req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
       if (url.pathname === "/raw/coverflow.recording.json") {

@@ -1,4 +1,4 @@
-# 🌸 The Democorder CLI (`democorder-cli`)
+# 🌸 The Democorder CLI (`democorder`)
 
 > Reproducible web demo recordings.
 
