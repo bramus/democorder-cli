@@ -53,7 +53,32 @@ import {
 
 export const DEFAULT_SCREENCAST_QUALITY = 88;
 export const DEFAULT_CAPTURE_SPEED = 1;
+export const AUTO_HIGH_FPS_THRESHOLD = 30;
+export const AUTO_HIGH_FPS_CAPTURE_SPEED = 0.5;
 const DEFAULT_INTERP_STEP_MS = 1000 / 60;
+
+export type CaptureSpeedOption = number | "auto";
+
+/**
+ * Resolves the effective capture speed factor for a recording.
+ * In `"auto"` mode (default), high-framerate recordings (`fps > 30`) record at
+ * `0.5x` speed and resample back to `1x` so `Page.startScreencast` has ample
+ * frame headroom; recordings at `<= 30fps` record at real-time `1x`.
+ */
+export function resolveCaptureSpeed(
+  requested: CaptureSpeedOption | undefined,
+  fps: number
+): number {
+  if (requested === undefined || requested === "auto") {
+    return fps > AUTO_HIGH_FPS_THRESHOLD
+      ? AUTO_HIGH_FPS_CAPTURE_SPEED
+      : DEFAULT_CAPTURE_SPEED;
+  }
+  if (typeof requested === "number" && Number.isFinite(requested) && requested > 0) {
+    return Math.max(0.1, Math.min(1, requested));
+  }
+  return DEFAULT_CAPTURE_SPEED;
+}
 
 type RawFrameData = string | Buffer;
 
@@ -411,7 +436,7 @@ export interface RecordRuntimeOptions {
   encodeAv1: boolean;
   generatePoster: boolean;
   keepFrames: boolean;
-  captureSpeed?: number;
+  captureSpeed?: CaptureSpeedOption;
   urlOverride?: string;
   baseUrl?: string;
   progress?: JobProgressReporter;
@@ -674,12 +699,7 @@ export async function recordJob(
     await send("Runtime.enable");
     await send("Page.bringToFront").catch(() => {});
 
-    const captureSpeed =
-      typeof options.captureSpeed === "number" &&
-      Number.isFinite(options.captureSpeed) &&
-      options.captureSpeed > 0
-        ? Math.min(1, options.captureSpeed)
-        : DEFAULT_CAPTURE_SPEED;
+    const captureSpeed = resolveCaptureSpeed(options.captureSpeed, fps);
     const scaleMs = (ms: number): number => (ms <= 0 ? 0 : ms / captureSpeed);
     const sleepDemo = (ms: number): Promise<void> => sleep(scaleMs(ms));
     const inputStepMs = 1000 / Math.max(30, Math.min(120, fps));
@@ -1117,9 +1137,10 @@ export async function recordJob(
     const defaultAxis = config.axis ?? "auto";
     const stepWord = enabledSteps.length === 1 ? "step" : "steps";
     const estSuffix = totalEstimatedMs > 0 ? ` (~${formatDuration(totalEstimatedMs)})` : "";
+    const speedSuffix = captureSpeed < 1 ? ` @ ${captureSpeed}×` : "";
     progress.startPhase(
       "record",
-      `Recording ${enabledSteps.length} ${stepWord}${estSuffix}...`
+      `Recording ${enabledSteps.length} ${stepWord}${estSuffix}${speedSuffix}...`
     );
 
     let completedEstimatedMs = 0;

@@ -26,6 +26,7 @@ import {
   loadRecordingJsonFile,
   recordJob,
   resolveJobOutputPaths,
+  type CaptureSpeedOption,
   type RecordJob,
 } from "./recorder.js";
 
@@ -38,7 +39,7 @@ interface CliArgs {
   generatePoster: boolean;
   dryRun: boolean;
   keepFrames: boolean;
-  captureSpeed: number;
+  captureSpeed: CaptureSpeedOption;
   chromePath?: string;
   ffmpegPath?: string;
   concurrency: number;
@@ -67,8 +68,9 @@ Options:
   --no-poster            Skip generating companion .avif poster image
   --dry-run              Validate JSON source(s) and resolved URLs without recording
   --keep-frames          Keep captured frames next to output video (debug)
-  --capture-speed <n>    Record at reduced speed (0.1–1, default: 1) and resample
-                         back to 1x (e.g. 0.5 for smoother 60fps 1440p captures)
+  --capture-speed <n|auto>
+                         Record at reduced speed (0.1–1) and resample back to 1x,
+                         or "auto" (default: 0.5 for >30fps, 1 otherwise)
   --chrome <path>        Path to Chrome binary (defaults to CHROME_BIN or auto-detect)
   --ffmpeg <path>        Path to ffmpeg binary (defaults to FFMPEG_BIN or auto-detect)
   --concurrency <n>      Parallel recordings for multiple files (1–8, default: 1)
@@ -84,7 +86,7 @@ function parseCliArgs(argv: string[]): CliArgs {
     generatePoster: true,
     dryRun: false,
     keepFrames: false,
-    captureSpeed: 1,
+    captureSpeed: "auto",
     concurrency: 1,
     verbosity: "normal",
   };
@@ -121,21 +123,31 @@ function parseCliArgs(argv: string[]): CliArgs {
     } else if (arg === "--keep-frames") {
       args.keepFrames = true;
     } else if (arg === "--capture-speed") {
-      const val = Number.parseFloat(argv[++i] ?? "");
-      if (!Number.isFinite(val) || val < 0.1 || val > 1) {
-        throw new Error(
-          "Invalid --capture-speed value: expected a number between 0.1 and 1 (e.g. 0.5)."
-        );
+      const raw = (argv[++i] ?? "").trim().toLowerCase();
+      if (raw === "auto") {
+        args.captureSpeed = "auto";
+      } else {
+        const val = Number.parseFloat(raw);
+        if (!Number.isFinite(val) || val < 0.1 || val > 1) {
+          throw new Error(
+            'Invalid --capture-speed value: expected "auto" or a number between 0.1 and 1 (e.g. 0.5).'
+          );
+        }
+        args.captureSpeed = val;
       }
-      args.captureSpeed = val;
     } else if (arg.startsWith("--capture-speed=")) {
-      const val = Number.parseFloat(arg.slice("--capture-speed=".length));
-      if (!Number.isFinite(val) || val < 0.1 || val > 1) {
-        throw new Error(
-          "Invalid --capture-speed value: expected a number between 0.1 and 1 (e.g. 0.5)."
-        );
+      const raw = arg.slice("--capture-speed=".length).trim().toLowerCase();
+      if (raw === "auto") {
+        args.captureSpeed = "auto";
+      } else {
+        const val = Number.parseFloat(raw);
+        if (!Number.isFinite(val) || val < 0.1 || val > 1) {
+          throw new Error(
+            'Invalid --capture-speed value: expected "auto" or a number between 0.1 and 1 (e.g. 0.5).'
+          );
+        }
+        args.captureSpeed = val;
       }
-      args.captureSpeed = val;
     } else if (arg === "--chrome") {
       args.chromePath = argv[++i];
       if (!args.chromePath) throw new Error("Missing path after --chrome.");

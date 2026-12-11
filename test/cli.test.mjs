@@ -13,6 +13,7 @@ import {
   DEFAULT_SCREENCAST_QUALITY,
   loadRecordingJsonFile,
   resampleFramesToCfr,
+  resolveCaptureSpeed,
   resolveJobOutputPaths,
 } from "../dist/cli/recorder.js";
 
@@ -220,9 +221,25 @@ describe("democorder remote URL support", () => {
     assert.match(stdout, /--capture-speed/);
   });
 
-  it("validates --capture-speed bounds and accepts valid values in --dry-run", async () => {
+  it("resolves auto capture speed by fps and validates --capture-speed bounds in CLI", async () => {
+    assert.equal(resolveCaptureSpeed(undefined, 30), 1);
+    assert.equal(resolveCaptureSpeed("auto", 30), 1);
+    assert.equal(resolveCaptureSpeed("auto", 24), 1);
+    assert.equal(resolveCaptureSpeed(undefined, 60), 0.5);
+    assert.equal(resolveCaptureSpeed("auto", 60), 0.5);
+    assert.equal(resolveCaptureSpeed(1, 60), 1);
+    assert.equal(resolveCaptureSpeed(0.25, 30), 0.25);
+
     const localJson = path.join(tmpDir, "speed-demo.recording.json");
     await fsp.writeFile(localJson, JSON.stringify(SAMPLE_RECORDING), "utf8");
+
+    const okAuto = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "--dry-run",
+      "--capture-speed=auto",
+      localJson,
+    ]);
+    assert.match(okAuto.stdout, /All recording sources are valid/);
 
     const ok = await execFileAsync(process.execPath, [
       CLI_BIN,
