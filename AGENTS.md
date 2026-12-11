@@ -5,10 +5,11 @@ Headless Chrome CDP video recorder CLI for portable `recording.json` files. Cons
 ## Commands
 
 See `package.json` for scripts (note `prebuild` and `pretypecheck` automatically rebuild `../democorder-lib`):
-- `npm run build` — builds `democorder-lib`, compiles `src/` to `dist/`, and marks `dist/index.js` executable.
+- `npm run build` — builds `democorder-lib`, cleans and compiles `src/` to `dist/`, then runs `postbuild` (`scripts/postbuild.js`) to rewrite `democorder-lib` imports directly to their owning `./lib/*.js` modules, copy only transitively reachable runtime `.js` modules into `dist/lib/`, copy `README.md`/`LICENSE`, mark `dist/index.js` executable, and emit a clean root-relative `dist/package.json` without `democorder-lib` in `dependencies`.
 - `npm run typecheck` — builds `democorder-lib` and runs `tsc --noEmit`.
 - `npm test` — builds and runs `node --test test/*.test.mjs`.
 - `npm run record -- <args>` — runs `dist/index.js` (also exposed as the `democorder` bin). Accepts local `recording.json` files or remote `http(s)://` JSON URLs (auto-busting GitHub Gist raw CDN cache). Use `--dry-run` to validate JSONs and URL resolution without launching Chrome.
+- `npm run pub` — builds and publishes `./dist` as the package root (`npm publish ./dist`). Direct `npm publish` from the repo root is blocked by `prepublishOnly`. Pass `-- --dry-run` to verify the tarball manifest locally.
 
 Requires a local Chrome/Chromium binary (auto-detected or `CHROME_BIN` / `--chrome`) and `ffmpeg` (`FFMPEG_BIN` / `--ffmpeg`), plus `sharp` (in `package.json`) for resizing and AVIF poster encoding.
 
@@ -20,6 +21,7 @@ Requires a local Chrome/Chromium binary (auto-detected or `CHROME_BIN` / `--chro
 - `src/cdp.ts` — Zero-dependency Chrome launcher (`findChrome`, `launchChrome`) and raw WebSocket CDP client (`createCdpSession`).
 - `src/encode.ts` — `ffmpeg` discovery, AV1 encoder detection, streaming frame piping for H.264 / AV1 MP4 with live `-progress pipe:1` parsing, and `sharp`-based AVIF poster output (`encodeMediaOutputs`).
 - `src/progress.ts` — Zero-dependency terminal progress reporter (`ProgressManager`, `createFfmpegProgressParser`, `sanitizeTerminalText`) supporting animated TTY phase/step/encode progress (single-job and concurrent multi-line dashboard) plus clean plain-text milestones for non-TTY/CI.
+- `scripts/postbuild.js` — Assembles `./dist` as a minimal, self-contained publishable package root (resolves imported `democorder-lib` symbols to their owning leaf modules, rewrites `dist/*.js` imports to `./lib/<module>.js`, copies only transitively reachable `.js` modules into `dist/lib/`, copies `README.md`/`LICENSE`, marks `dist/index.js` executable, and writes a rewritten `dist/package.json` with `democorder-lib` removed from `dependencies`, `./dist/` stripped, and repo-only fields removed).
 
 ## Key Architectural Decisions & Invariants
 

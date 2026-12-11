@@ -5,20 +5,20 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "democorder": "./dist/index.js"
+    "democorder": "dist/index.js"
   },
-  "files": [
-    "dist",
-    "README.md"
-  ],
   "scripts": {
     "build:lib": "npm --prefix ../democorder-lib run build",
-    "prebuild": "npm run build:lib",
-    "build": "tsc && chmod +x dist/index.js",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
+    "prebuild": "npm run build:lib && npm run clean",
+    "build": "tsc",
+    "postbuild": "node scripts/postbuild.js",
     "pretypecheck": "npm run build:lib",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
-    "record": "node ./dist/index.js"
+    "record": "node ./dist/index.js",
+    "prepublishOnly": "if [ -z \"$PUBLISH\" ]; then printf '\\n🛑 ERROR: This package must be published using `npm run pub`\\n\\n' && exit 1; fi",
+    "pub": "PUBLISH=true npm run build && npm publish ./dist"
   },
   "engines": {
     "node": ">=22.0.0"
