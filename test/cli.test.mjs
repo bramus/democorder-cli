@@ -12,11 +12,11 @@ import {
   buildRemoteFetchUrl,
   loadRecordingJsonFile,
   resolveJobOutputPaths,
-} from "../dist/recorder.js";
+} from "../dist/cli/recorder.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CLI_BIN = path.resolve(__dirname, "../dist/index.js");
+const CLI_BIN = path.resolve(__dirname, "../dist/cli/index.js");
 
 const SAMPLE_RECORDING = {
   name: "Scroll Snap Coverflow",

@@ -6,7 +6,7 @@
     "lib": ["ES2023"],
     "types": ["node"],
     "rootDir": "./src",
-    "outDir": "./dist",
+    "outDir": "./dist/cli",
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,

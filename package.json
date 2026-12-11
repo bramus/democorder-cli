@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "democorder": "dist/index.js"
+    "democorder": "dist/cli/index.js"
   },
   "scripts": {
     "build:lib": "npm --prefix ../democorder-lib run build",
@@ -16,7 +16,7 @@
     "pretypecheck": "npm run build:lib",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
-    "record": "node ./dist/index.js",
+    "record": "node ./dist/cli/index.js",
     "prepublishOnly": "if [ -z \"$PUBLISH\" ]; then printf '\\n🛑 ERROR: This package must be published using `npm run pub`\\n\\n' && exit 1; fi",
     "pub": "PUBLISH=true npm run build && npm publish ./dist"
   },

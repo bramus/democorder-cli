@@ -6,10 +6,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(rootDir, "dist");
-const vendoredLibDir = path.join(distDir, "lib");
+const cliDir = path.join(distDir, "cli");
+const vendoredLibDir = path.join(cliDir, "lib");
 
-if (!fs.existsSync(distDir)) {
-  throw new Error("Expected ./dist to exist after TypeScript compilation.");
+if (!fs.existsSync(cliDir)) {
+  throw new Error("Expected ./dist/cli to exist after TypeScript compilation.");
 }
 
 // 1. Resolve compiled democorder-lib and build an export -> defining-module map
@@ -57,7 +58,7 @@ async function indexLibExports(modRelPath, visited = new Set()) {
 
 await indexLibExports(libEntryRel);
 
-// 2. Rewrite "democorder-lib" imports in dist/*.js directly to owning ./lib/*.js modules
+// 2. Rewrite "democorder-lib" imports in dist/cli/*.js directly to owning ./lib/*.js modules
 const NAMED_LIB_IMPORT_RE =
   /\bimport\s*\{([^}]*)\}\s*from\s*(["'])democorder-lib\2\s*;?/g;
 const SUBPATH_LIB_IMPORT_RE =
@@ -148,7 +149,7 @@ function rewriteDistImports(dir) {
   }
 }
 
-rewriteDistImports(distDir);
+rewriteDistImports(cliDir);
 
 // 3. Walk transitive runtime imports inside democorder-lib and copy ONLY reachable .js files
 const queue = [...neededLibModules];
@@ -192,8 +193,8 @@ for (const file of filesToCopy) {
   }
 }
 
-// 5. Ensure CLI entrypoint in dist/ is executable
-const cliEntry = path.join(distDir, "index.js");
+// 5. Ensure CLI entrypoint in dist/cli/ is executable
+const cliEntry = path.join(cliDir, "index.js");
 if (fs.existsSync(cliEntry)) {
   fs.chmodSync(cliEntry, 0o755);
 }

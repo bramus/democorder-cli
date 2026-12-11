@@ -8,7 +8,7 @@ import {
   renderProgressBar,
   sanitizeTerminalText,
   truncateAnsiLine,
-} from "../dist/progress.js";
+} from "../dist/cli/progress.js";
 
 function createMockStream(options = {}) {
   let buffer = "";
