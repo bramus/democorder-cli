@@ -214,11 +214,31 @@ describe("democorder remote URL support", () => {
     assert.match(stdout, /All recording sources are valid/);
   });
 
-  it("documents --verbose, --quiet, and --capture-speed flags in --help output", async () => {
-    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
-    assert.match(stdout, /--verbose/);
-    assert.match(stdout, /-q, --quiet/);
-    assert.match(stdout, /--capture-speed/);
+  it("outputs the Democorder banner with package version and blank line on startup and --help", async () => {
+    const pkg = JSON.parse(
+      await fsp.readFile(path.resolve(__dirname, "../package.json"), "utf8")
+    );
+    const expectedPrefix = `🌸 The Democorder v${pkg.version}\n\n`;
+
+    const help = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
+    assert.equal(help.stdout.startsWith(expectedPrefix), true);
+    assert.match(help.stdout, /--verbose/);
+    assert.match(help.stdout, /-q, --quiet/);
+    assert.match(help.stdout, /--capture-speed/);
+
+    const localJson = path.join(tmpDir, "banner-demo.recording.json");
+    await fsp.writeFile(localJson, JSON.stringify(SAMPLE_RECORDING), "utf8");
+
+    const dry = await execFileAsync(process.execPath, [CLI_BIN, "--dry-run", localJson]);
+    assert.equal(dry.stdout.startsWith(expectedPrefix), true);
+
+    const quiet = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "--quiet",
+      "--dry-run",
+      localJson,
+    ]);
+    assert.equal(quiet.stdout.startsWith(expectedPrefix), false);
   });
 
   it("resolves auto capture speed by fps and validates --capture-speed bounds in CLI", async () => {

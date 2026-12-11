@@ -46,8 +46,32 @@ interface CliArgs {
   verbosity: ProgressVerbosity;
 }
 
+function readCliVersion(): string {
+  for (const relPath of ["../package.json", "../../package.json"]) {
+    try {
+      const pkgUrl = new URL(relPath, import.meta.url);
+      const parsed = JSON.parse(fs.readFileSync(pkgUrl, "utf8")) as {
+        version?: string;
+      };
+      if (typeof parsed.version === "string" && parsed.version.trim()) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return "0.0.0";
+}
+
+const CLI_VERSION = readCliVersion();
+
+function printBanner(): void {
+  console.log(`🌸 The Democorder v${CLI_VERSION}\n`);
+}
+
 function printUsage(): void {
-  console.log(`🌸 The Democorder CLI — Scripted, reproducible web demo recordings
+  console.log(`🌸 The Democorder v${CLI_VERSION}
+
 Usage: democorder [options] <recording.json | url> [more ...]
 
 Records scripted, real-time 1x demo videos from portable recording.json files
@@ -274,6 +298,10 @@ function buildJobs(args: CliArgs): RecordJob[] {
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   const jobs = buildJobs(args);
+
+  if (args.verbosity !== "quiet") {
+    printBanner();
+  }
 
   if (args.dryRun) {
     console.log(`Validating ${jobs.length} recording source(s)...`);
