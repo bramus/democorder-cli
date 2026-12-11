@@ -1,7 +1,7 @@
 {
   "name": "democorder",
   "version": "1.0.0",
-  "description": "🌸 The Democorder CLI — Reproducible web demo recordings via headless Chrome CDP.",
+  "description": "🌸 The Democorder CLI — Scripted, reproducible web demo recordings.",
   "type": "module",
   "license": "MIT",
   "bin": {

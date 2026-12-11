@@ -1,6 +1,6 @@
 # 🌸 The Democorder CLI (`democorder`)
 
-> Reproducible web demo recordings.
+> Scripted, reproducible web demo recordings.
 
 Headless Chrome CDP video recorder CLI for portable `recording.json` files built with [The Democorder](../democorder-studio) and [`democorder-lib`](../democorder-lib).
 
