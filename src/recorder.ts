@@ -51,7 +51,46 @@ import {
   type JobProgressReporter,
 } from "./progress.js";
 
-const INTERP_STEP_MS = 16;
+export const DEFAULT_SCREENCAST_QUALITY = 88;
+export const DEFAULT_CAPTURE_SPEED = 1;
+const DEFAULT_INTERP_STEP_MS = 1000 / 60;
+
+type RawFrameData = string | Buffer;
+
+/**
+ * Resamples timestamped raw frames onto a constant-frame-rate timeline using
+ * bounded nearest-neighbor matching: prefers the closest frame within +/- half
+ * a frame interval so slightly late frames don't trigger duplicate/skip judder,
+ * without pulling future frames across larger static gaps.
+ */
+export function resampleFramesToCfr<T>(
+  rawFrames: ReadonlyArray<{ t: number; frame: T }>,
+  totalOutputFrames: number,
+  fps: number
+): T[] {
+  if (rawFrames.length === 0 || totalOutputFrames <= 0) {
+    return [];
+  }
+  const out: T[] = new Array(totalOutputFrames);
+  const halfFrame = 0.5 / fps;
+  let srcIdx = 0;
+
+  for (let k = 0; k < totalOutputFrames; k++) {
+    const targetT = k / fps;
+    const cutoff = targetT + halfFrame;
+    while (
+      srcIdx + 1 < rawFrames.length &&
+      rawFrames[srcIdx + 1].t <= cutoff &&
+      (rawFrames[srcIdx + 1].t <= targetT ||
+        Math.abs(rawFrames[srcIdx + 1].t - targetT) <=
+          Math.abs(rawFrames[srcIdx].t - targetT))
+    ) {
+      srcIdx++;
+    }
+    out[k] = rawFrames[srcIdx].frame;
+  }
+  return out;
+}
 
 interface ResolvedRect {
   left: number;
@@ -70,19 +109,50 @@ interface ResolvedPoint {
   rect: ResolvedRect | null;
 }
 
+function createPipelinedDispatcher(maxInFlight = 3) {
+  const inFlight: Array<Promise<unknown>> = [];
+  let firstError: unknown = null;
+  return {
+    async dispatch(task: () => Promise<unknown>): Promise<void> {
+      if (firstError) throw firstError;
+      const p = task().catch((err) => {
+        if (!firstError) firstError = err;
+      });
+      inFlight.push(p);
+      void p.finally(() => {
+        const idx = inFlight.indexOf(p);
+        if (idx >= 0) inFlight.splice(idx, 1);
+      });
+      if (inFlight.length >= maxInFlight) {
+        await inFlight[0];
+        if (firstError) throw firstError;
+      }
+    },
+    async flush(): Promise<void> {
+      if (inFlight.length > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
+      if (firstError) throw firstError;
+    },
+  };
+}
+
 async function animateOver(
   durationMs: number,
-  onTick: (t: number) => Promise<void>
+  onTick: (t: number) => Promise<void>,
+  stepMs = DEFAULT_INTERP_STEP_MS
 ): Promise<void> {
-  const dur = Math.max(INTERP_STEP_MS, Number(durationMs) || INTERP_STEP_MS);
+  const step = Math.max(4, stepMs);
+  const dur = Math.max(step, Number(durationMs) || step);
   const start = performance.now();
   while (true) {
     const elapsed = performance.now() - start;
     const t = Math.min(1, elapsed / dur);
     await onTick(t);
     if (t >= 1) break;
-    const targetNext = Math.min(dur, elapsed + INTERP_STEP_MS);
-    const wait = targetNext - (performance.now() - start);
+    const nowElapsed = performance.now() - start;
+    const targetNext = Math.min(dur, (Math.floor(nowElapsed / step) + 1) * step);
+    const wait = targetNext - nowElapsed;
     if (wait > 1) {
       await sleep(wait);
     }
@@ -341,6 +411,7 @@ export interface RecordRuntimeOptions {
   encodeAv1: boolean;
   generatePoster: boolean;
   keepFrames: boolean;
+  captureSpeed?: number;
   urlOverride?: string;
   baseUrl?: string;
   progress?: JobProgressReporter;
@@ -601,6 +672,28 @@ export async function recordJob(
 
     await send("Page.enable");
     await send("Runtime.enable");
+    await send("Page.bringToFront").catch(() => {});
+
+    const captureSpeed =
+      typeof options.captureSpeed === "number" &&
+      Number.isFinite(options.captureSpeed) &&
+      options.captureSpeed > 0
+        ? Math.min(1, options.captureSpeed)
+        : DEFAULT_CAPTURE_SPEED;
+    const scaleMs = (ms: number): number => (ms <= 0 ? 0 : ms / captureSpeed);
+    const sleepDemo = (ms: number): Promise<void> => sleep(scaleMs(ms));
+    const inputStepMs = 1000 / Math.max(30, Math.min(120, fps));
+
+    const applyAnimationPlaybackRate = async () => {
+      if (captureSpeed < 1) {
+        await send("Animation.enable").catch(() => {});
+        await send("Animation.setPlaybackRate", {
+          playbackRate: captureSpeed,
+        }).catch(() => {});
+      }
+    };
+    await applyAnimationPlaybackRate();
+
     await send("Emulation.setEmulatedMedia", {
       features: [
         { name: "prefers-color-scheme", value: colorScheme },
@@ -629,6 +722,7 @@ export async function recordJob(
       interceptAlert: Boolean(config.interceptAlert),
       alertOrigin: config.alertOrigin || new URL(resolvedUrl).hostname || "demo",
       scrollbarTarget,
+      captureSpeed,
     });
 
     await send("Page.addScriptToEvaluateOnNewDocument", {
@@ -640,6 +734,7 @@ export async function recordJob(
     const loadPromise = once("Page.loadEventFired", 30000);
     await send("Page.navigate", { url: resolvedUrl });
     await loadPromise;
+    await applyAnimationPlaybackRate();
 
     const evalVal = async <T = unknown>(
       expression: string,
@@ -695,39 +790,47 @@ export async function recordJob(
     const screencastQuality =
       typeof config.screencastQuality === "number" && Number.isFinite(config.screencastQuality)
         ? Math.max(50, Math.min(100, Math.round(config.screencastQuality)))
-        : 98;
+        : DEFAULT_SCREENCAST_QUALITY;
 
     let recordingActive = false;
     let tStartPerf = 0;
     let tStartMeta: number | null = null;
-    let latestIncomingFrame: Buffer | null = null;
-    const rawFrames: Array<{ t: number; buf: Buffer }> = [];
+    const incomingState: {
+      latest: {
+        data: RawFrameData;
+        metaTs: number | null;
+        recvPerf: number;
+      } | null;
+    } = { latest: null };
+    const rawFrames: Array<{ t: number; frame: RawFrameData }> = [];
 
     on("Page.screencastFrame", (params) => {
       void send("Page.screencastFrameAck", {
         sessionId: params.sessionId,
       }).catch(() => {});
-      const buf = Buffer.from(String(params.data), "base64");
+      const recvPerf = performance.now();
+      const data = String(params.data);
       const metadata = params.metadata as { timestamp?: number } | undefined;
       const metaTs =
         typeof metadata?.timestamp === "number" && Number.isFinite(metadata.timestamp)
           ? metadata.timestamp
           : null;
-      latestIncomingFrame = buf;
+      incomingState.latest = { data, metaTs, recvPerf };
       if (recordingActive) {
-        const wallT = Math.max(0, (performance.now() - tStartPerf) / 1000);
-        let t = wallT;
+        const wallRealSec = Math.max(0, (recvPerf - tStartPerf) / 1000);
+        let tReal = wallRealSec;
         if (metaTs !== null) {
           if (tStartMeta === null) {
-            tStartMeta = metaTs - wallT;
+            tStartMeta = metaTs - wallRealSec;
           }
-          t = Math.max(0, metaTs - tStartMeta);
+          tReal = Math.max(0, metaTs - tStartMeta);
         }
-        if (rawFrames.length > 0 && t < rawFrames[rawFrames.length - 1].t) {
-          t = rawFrames[rawFrames.length - 1].t;
+        let tDemo = tReal * captureSpeed;
+        if (rawFrames.length > 0 && tDemo < rawFrames[rawFrames.length - 1].t) {
+          tDemo = rawFrames[rawFrames.length - 1].t;
         }
-        rawFrames.push({ t, buf });
-        progress.onRecordingTick(t * 1000, rawFrames.length);
+        rawFrames.push({ t: tDemo, frame: data });
+        progress.onRecordingTick(tDemo * 1000, rawFrames.length);
       }
     });
 
@@ -740,12 +843,12 @@ export async function recordJob(
     });
 
     await evalVal("window.__recordHelpers.nudgeRepaint()").catch(() => {});
-    for (let i = 0; i < 40 && !latestIncomingFrame; i++) {
+    for (let i = 0; i < 40 && !incomingState.latest; i++) {
       await sleep(20);
     }
 
-    let firstFrameBuf: Buffer | null = latestIncomingFrame;
-    if (!firstFrameBuf) {
+    let firstFrameData: RawFrameData | null = incomingState.latest?.data ?? null;
+    if (!firstFrameData) {
       const shot = await send<{ data: string }>("Page.captureScreenshot", {
         format: screencastFormat,
         ...(screencastFormat === "jpeg" ? { quality: screencastQuality } : {}),
@@ -763,18 +866,22 @@ export async function recordJob(
               : await pipeline.png().toBuffer();
         }
       }
-      firstFrameBuf = captured;
+      firstFrameData = captured;
     }
 
-    const initialFrameBuf: Buffer = firstFrameBuf;
+    const initialFrameData: RawFrameData = firstFrameData;
     tStartPerf = performance.now();
-    rawFrames.push({ t: 0, buf: initialFrameBuf });
+    if (incomingState.latest && incomingState.latest.metaTs !== null) {
+      tStartMeta =
+        incomingState.latest.metaTs + (tStartPerf - incomingState.latest.recvPerf) / 1000;
+    }
+    rawFrames.push({ t: 0, frame: initialFrameData });
     recordingActive = true;
     await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
     progress.completePhase("prepare", "Page ready");
 
     const cursorMirror: InitialCursorState = { ...initialCursor };
-    let explicitPosterBuf: Buffer | null = null;
+    let explicitPosterData: RawFrameData | null = null;
 
     const syncCursorToPage = async () => {
       await evalVal(
@@ -870,33 +977,91 @@ export async function recordJob(
         cursorMirror.x = targetX;
         cursorMirror.y = targetY;
         cursorMirror.visible = cursorMirror.type !== "none";
-        if (dispatchMove) {
-          await send("Input.dispatchMouseEvent", {
-            type: "mouseMoved",
-            x: targetX,
-            y: targetY,
-          });
-        }
-        if (cursorEnabled) {
-          await evalVal(`window.__recordHelpers.setCursor(${targetX}, ${targetY}, true)`);
-        }
+        await Promise.all([
+          dispatchMove
+            ? send("Input.dispatchMouseEvent", {
+                type: "mouseMoved",
+                x: targetX,
+                y: targetY,
+              })
+            : Promise.resolve(),
+          cursorEnabled
+            ? evalVal(`window.__recordHelpers.setCursor(${targetX}, ${targetY}, true)`)
+            : Promise.resolve(),
+        ]);
         return;
       }
 
-      await animateOver(durationMs, async (rawT) => {
-        const t = easingFn(rawT);
-        const x = startX + (targetX - startX) * t;
-        const y = startY + (targetY - startY) * t;
-        cursorMirror.x = x;
-        cursorMirror.y = y;
-        cursorMirror.visible = cursorMirror.type !== "none";
-        if (dispatchMove) {
-          await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-        }
+      const scaledDur = scaleMs(durationMs);
+
+      if (!dispatchMove) {
         if (cursorEnabled) {
-          await evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`);
+          await evalVal(
+            `window.__recordHelpers.animateCursor(${startX}, ${startY}, ${targetX}, ${targetY}, ${scaledDur}, ${JSON.stringify(easingName)})`,
+            true
+          );
+        } else {
+          await sleep(scaledDur);
         }
-      });
+        cursorMirror.x = targetX;
+        cursorMirror.y = targetY;
+        cursorMirror.visible = cursorMirror.type !== "none";
+        return;
+      }
+
+      const canAutoTrack =
+        cursorEnabled &&
+        startX >= 0 &&
+        startX <= viewportWidth &&
+        startY >= 0 &&
+        startY <= viewportHeight &&
+        targetX >= 0 &&
+        targetX <= viewportWidth &&
+        targetY >= 0 &&
+        targetY <= viewportHeight &&
+        !(await evalVal<boolean>("window.__recordHelpers.hasIframes()").catch(() => true));
+
+      if (canAutoTrack) {
+        await evalVal("window.__recordHelpers.setAutoTrackPointer(true)").catch(() => {});
+      }
+
+      const pipeline = createPipelinedDispatcher(3);
+      try {
+        await animateOver(
+          scaledDur,
+          async (rawT) => {
+            const t = easingFn(rawT);
+            const x = startX + (targetX - startX) * t;
+            const y = startY + (targetY - startY) * t;
+            cursorMirror.x = x;
+            cursorMirror.y = y;
+            cursorMirror.visible = cursorMirror.type !== "none";
+            if (canAutoTrack) {
+              await pipeline.dispatch(() =>
+                send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y })
+              );
+            } else {
+              await pipeline.dispatch(() =>
+                Promise.all([
+                  send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }),
+                  cursorEnabled
+                    ? evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`)
+                    : Promise.resolve(),
+                ])
+              );
+            }
+          },
+          inputStepMs
+        );
+        await pipeline.flush();
+      } finally {
+        await pipeline.flush().catch(() => {});
+        if (canAutoTrack) {
+          await evalVal(
+            `window.__recordHelpers.setAutoTrackPointer(false); window.__recordHelpers.setCursor(${targetX}, ${targetY}, true);`
+          ).catch(() => {});
+        }
+      }
     };
 
     const playClickRing = async (
@@ -905,16 +1070,15 @@ export async function recordJob(
       durationMs = 260,
       enabled = clickEffectDefault
     ) => {
+      const scaledDur = scaleMs(durationMs);
       if (!cursorEnabled || !enabled) {
-        await sleep(durationMs);
+        await sleep(scaledDur);
         return;
       }
-      await animateOver(durationMs, async (t) => {
-        await evalVal(
-          `window.__recordHelpers.setClickRing(${x}, ${y}, ${t.toFixed(3)})`
-        );
-      });
-      await evalVal(`window.__recordHelpers.setClickRing(${x}, ${y}, 1)`);
+      await evalVal(
+        `window.__recordHelpers.animateClickRing(${x}, ${y}, ${scaledDur})`,
+        true
+      );
     };
 
     const dispatchKeyPress = async (
@@ -973,7 +1137,7 @@ export async function recordJob(
         estimatedMs: stepEstMs,
         completedEstimatedMs,
         totalEstimatedMs,
-        recordingElapsedMs: Math.max(0, performance.now() - tStartPerf),
+        recordingElapsedMs: Math.max(0, (performance.now() - tStartPerf) * captureSpeed),
         rawFrames: rawFrames.length,
       };
       const stepWallStart = performance.now();
@@ -985,9 +1149,9 @@ export async function recordJob(
 
       if (action === "wait") {
         const s = rawStep as { duration?: number };
-        await sleep(Math.max(16, Number(s.duration ?? 500)));
+        await sleepDemo(Math.max(16, Number(s.duration ?? 500)));
       } else if (action === "poster") {
-        explicitPosterBuf = latestIncomingFrame || initialFrameBuf;
+        explicitPosterData = incomingState.latest?.data || initialFrameData;
       } else if (action === "setPointer") {
         const s = rawStep as { type?: PointerType; visible?: boolean; duration?: number };
         await setPointerState(
@@ -995,7 +1159,7 @@ export async function recordJob(
           s.visible !== undefined ? Boolean(s.visible) : undefined
         );
         if (s.duration && s.duration > 0) {
-          await sleep(s.duration);
+          await sleepDemo(s.duration);
         }
       } else if (action === "moveTo") {
         const s = rawStep as Extract<typeof rawStep, { action: "moveTo" | "move" | "hover" }>;
@@ -1010,7 +1174,7 @@ export async function recordJob(
           s.easing ?? "easeInOutCubic"
         );
         if (s.holdDuration && s.holdDuration > 0) {
-          await sleep(s.holdDuration);
+          await sleepDemo(s.holdDuration);
         }
       } else if (action === "click") {
         const s = rawStep as Extract<typeof rawStep, { action: "click" }>;
@@ -1026,7 +1190,7 @@ export async function recordJob(
           s.easing ?? "easeInOutCubic"
         );
         if (s.holdBeforePress && s.holdBeforePress > 0) {
-          await sleep(s.holdBeforePress);
+          await sleepDemo(s.holdBeforePress);
         }
 
         const { mask: modMask } = parseModifiers(s.modifiers);
@@ -1052,7 +1216,7 @@ export async function recordJob(
           modifiers: modMask,
         });
 
-        await sleep(s.pressDuration ?? 80);
+        await sleepDemo(s.pressDuration ?? 80);
 
         await send("Input.dispatchMouseEvent", {
           type: "mouseReleased",
@@ -1069,12 +1233,13 @@ export async function recordJob(
         if (s.waitForNavigation) {
           const navStart = performance.now();
           await navPromise;
+          await applyAnimationPlaybackRate();
           await evalVal(
             "window.__recordHelpers && window.__recordHelpers.waitReady(null)",
             true
           ).catch(() => {});
           await syncCursorToPage();
-          const remaining = (s.duration ?? 900) - (performance.now() - navStart);
+          const remaining = scaleMs(s.duration ?? 900) - (performance.now() - navStart);
           if (remaining > 0) await sleep(remaining);
         } else {
           if (cursorEnabled) {
@@ -1084,7 +1249,7 @@ export async function recordJob(
           const ringMs = Math.min(260, settleMs);
           await playClickRing(pt.x, pt.y, ringMs, clickEffectDefault);
           if (settleMs > ringMs) {
-            await sleep(settleMs - ringMs);
+            await sleepDemo(settleMs - ringMs);
           }
         }
 
@@ -1159,7 +1324,7 @@ export async function recordJob(
         }
         await moveCursorTo(startPt.x, startPt.y, s.moveDuration ?? 320);
         if (s.holdBeforePress && s.holdBeforePress > 0) {
-          await sleep(s.holdBeforePress);
+          await sleepDemo(s.holdBeforePress);
         }
 
         const useTouch = s.input === "touch";
@@ -1188,7 +1353,17 @@ export async function recordJob(
 
         let lastX = startPt.x;
         let lastY = startPt.y;
+        const canAutoTrackDrag =
+          cursorEnabled &&
+          !useTouch &&
+          !s.frame &&
+          !(await evalVal<boolean>("window.__recordHelpers.hasIframes()").catch(() => true));
 
+        if (canAutoTrackDrag) {
+          await evalVal("window.__recordHelpers.setAutoTrackPointer(true)").catch(() => {});
+        }
+
+        const dragPipeline = createPipelinedDispatcher(3);
         try {
           if (useTouch) {
             await send("Input.dispatchTouchEvent", {
@@ -1207,48 +1382,83 @@ export async function recordJob(
               clickCount: 1,
             });
           }
-          await sleep(60);
+          await sleepDemo(60);
 
-          await animateOver(s.duration ?? 1000, async (rawT) => {
-            const t = easingFn(rawT);
-            let x: number;
-            let y: number;
-            if (pattern === "circle") {
-              const pt = sampleCircleDragPoint(startPt.x, startPt.y, s, t);
-              x = pt.x;
-              y = pt.y;
-            } else if (hasWaypoints && s.waypoints) {
-              const pt = sampleWaypointDragPoint(startPt.x, startPt.y, s.waypoints, t);
-              x = pt.x;
-              y = pt.y;
-            } else {
-              x = startPt.x + (endX - startPt.x) * t;
-              y = startPt.y + (endY - startPt.y) * t;
-            }
-            lastX = x;
-            lastY = y;
-            cursorMirror.x = x;
-            cursorMirror.y = y;
+          await animateOver(
+            scaleMs(s.duration ?? 1000),
+            async (rawT) => {
+              const t = easingFn(rawT);
+              let x: number;
+              let y: number;
+              if (pattern === "circle") {
+                const pt = sampleCircleDragPoint(startPt.x, startPt.y, s, t);
+                x = pt.x;
+                y = pt.y;
+              } else if (hasWaypoints && s.waypoints) {
+                const pt = sampleWaypointDragPoint(startPt.x, startPt.y, s.waypoints, t);
+                x = pt.x;
+                y = pt.y;
+              } else {
+                x = startPt.x + (endX - startPt.x) * t;
+                y = startPt.y + (endY - startPt.y) * t;
+              }
+              lastX = x;
+              lastY = y;
+              cursorMirror.x = x;
+              cursorMirror.y = y;
 
-            if (useTouch) {
-              await send("Input.dispatchTouchEvent", {
-                type: "touchMove",
-                touchPoints: [{ x: Math.round(x), y: Math.round(y), id: 1 }],
-              });
-            } else {
-              await send("Input.dispatchMouseEvent", {
-                type: "mouseMoved",
-                x,
-                y,
-                button: "left",
-                buttons: 1,
-              });
-            }
-            if (cursorEnabled) {
-              await evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`);
-            }
-          });
+              const inBounds =
+                x >= 0 && x <= viewportWidth && y >= 0 && y <= viewportHeight;
+
+              if (useTouch) {
+                await dragPipeline.dispatch(() =>
+                  Promise.all([
+                    send("Input.dispatchTouchEvent", {
+                      type: "touchMove",
+                      touchPoints: [{ x: Math.round(x), y: Math.round(y), id: 1 }],
+                    }),
+                    cursorEnabled
+                      ? evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`)
+                      : Promise.resolve(),
+                  ])
+                );
+              } else if (canAutoTrackDrag && inBounds) {
+                await dragPipeline.dispatch(() =>
+                  send("Input.dispatchMouseEvent", {
+                    type: "mouseMoved",
+                    x,
+                    y,
+                    button: "left",
+                    buttons: 1,
+                  })
+                );
+              } else {
+                await dragPipeline.dispatch(() =>
+                  Promise.all([
+                    send("Input.dispatchMouseEvent", {
+                      type: "mouseMoved",
+                      x,
+                      y,
+                      button: "left",
+                      buttons: 1,
+                    }),
+                    cursorEnabled
+                      ? evalVal(`window.__recordHelpers.setCursor(${x}, ${y}, true)`)
+                      : Promise.resolve(),
+                  ])
+                );
+              }
+            },
+            inputStepMs
+          );
+          await dragPipeline.flush();
         } finally {
+          await dragPipeline.flush().catch(() => {});
+          if (canAutoTrackDrag) {
+            await evalVal(
+              `window.__recordHelpers.setAutoTrackPointer(false); window.__recordHelpers.setCursor(${lastX}, ${lastY}, true);`
+            ).catch(() => {});
+          }
           if (useTouch) {
             await send("Input.dispatchTouchEvent", {
               type: "touchEnd",
@@ -1281,7 +1491,7 @@ export async function recordJob(
         if (endPointer !== false) {
           await setPointerState(endPointer);
         }
-        await sleep(s.releaseDuration ?? 160);
+        await sleepDemo(s.releaseDuration ?? 160);
       } else if (action === "focus") {
         const s = rawStep as Extract<typeof rawStep, { action: "focus" }>;
         if (typeof s.selector !== "string" || !s.selector.trim()) {
@@ -1298,11 +1508,11 @@ export async function recordJob(
           `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
         );
         if (!ok) throw new Error(`Could not focus "${s.selector}".`);
-        await sleep(s.duration ?? 220);
+        await sleepDemo(s.duration ?? 220);
       } else if (action === "blur") {
         const s = rawStep as Extract<typeof rawStep, { action: "blur" }>;
         await evalVal("window.__recordHelpers.blurActive()");
-        await sleep(s.duration ?? 180);
+        await sleepDemo(s.duration ?? 180);
       } else if (action === "type") {
         const s = rawStep as Extract<typeof rawStep, { action: "type" }>;
         if (typeof s.text !== "string") {
@@ -1349,7 +1559,7 @@ export async function recordJob(
               buttons: 1,
               clickCount: 1,
             });
-            await sleep(60);
+            await sleepDemo(60);
             await send("Input.dispatchMouseEvent", {
               type: "mouseReleased",
               x: pt.x,
@@ -1374,7 +1584,7 @@ export async function recordJob(
           if (s.click !== false) {
             await playClickRing(pt.x, pt.y, 200, clickEffectDefault);
           } else {
-            await sleep(60);
+            await sleepDemo(60);
           }
         }
 
@@ -1422,13 +1632,13 @@ export async function recordJob(
           } else {
             await send("Input.insertText", { text: ch });
           }
-          await sleep(charDelay);
+          await sleepDemo(charDelay);
         }
 
         if (changedPointer && cursorEnabled && s.restorePointer !== false) {
           await setPointerState(prevPointer);
         }
-        await sleep(s.duration ?? 250);
+        await sleepDemo(s.duration ?? 250);
       } else if (action === "changeInput") {
         const s = rawStep as Extract<
           typeof rawStep,
@@ -1468,7 +1678,7 @@ export async function recordJob(
               : 1;
           const startVal = Number.parseFloat(info.value ?? String(min));
           const targetVal = s.value as number;
-          const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+          const easingName = s.easing ?? "easeInOutCubic";
 
           const trackLeft = pt.rect.left + 10;
           const trackWidth = Math.max(1, pt.rect.width - 20);
@@ -1484,39 +1694,26 @@ export async function recordJob(
             await evalVal("window.__recordHelpers.setCursorPressed(true)");
           }
 
-          await animateOver(s.duration ?? 900, async (rawT) => {
-            const t = easingFn(rawT);
-            const rawVal = startVal + (targetVal - startVal) * t;
-            const quantized = min + Math.round((rawVal - min) / stepInc) * stepInc;
-            const clamped = Math.max(min, Math.min(max, Number(quantized.toFixed(4))));
-            const cx = valueToX(clamped);
-            cursorMirror.x = cx;
-            cursorMirror.y = pt.rect!.cy;
-            await evalVal(
-              `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(clamped)}, false)`
-            );
-            if (cursorEnabled) {
-              await evalVal(
-                `window.__recordHelpers.setCursor(${cx}, ${pt.rect!.cy}, true)`
-              );
-            }
-          });
-
-          await evalVal(
-            `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(targetVal)}, true)`
+          const endPos = await evalVal<{ x: number; y: number } | null>(
+            `window.__recordHelpers.animateRangeInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${startVal}, ${targetVal}, ${min}, ${max}, ${stepInc}, ${trackLeft}, ${trackWidth}, ${pt.rect.cy}, ${scaleMs(s.duration ?? 900)}, ${JSON.stringify(easingName)}, ${JSON.stringify(cursorEnabled)})`,
+            true
           );
+          if (endPos) {
+            cursorMirror.x = endPos.x;
+            cursorMirror.y = endPos.y;
+          }
           cursorMirror.pressed = false;
           if (cursorEnabled) {
             await evalVal("window.__recordHelpers.setCursorPressed(false)");
           }
           await setPointerState(s.endPointer ?? prevPointer);
-          await sleep(120);
+          await sleepDemo(120);
         } else {
           if (cursorEnabled && s.moveTo !== false) {
             await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
             cursorMirror.pressed = true;
             await evalVal("window.__recordHelpers.setCursorPressed(true)");
-            await sleep(70);
+            await sleepDemo(70);
           }
           const ok = await evalVal<boolean>(
             `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(s.value)}, true)`
@@ -1526,7 +1723,7 @@ export async function recordJob(
             cursorMirror.pressed = false;
             await evalVal("window.__recordHelpers.setCursorPressed(false)");
           }
-          await sleep(s.duration ?? 300);
+          await sleepDemo(s.duration ?? 300);
           if (s.blur) {
             await evalVal("window.__recordHelpers.blurActive()");
           }
@@ -1575,7 +1772,7 @@ export async function recordJob(
             buttons: 1,
             clickCount: 1,
           });
-          await sleep(60);
+          await sleepDemo(60);
           await send("Input.dispatchMouseEvent", {
             type: "mouseReleased",
             x: pt.x,
@@ -1586,9 +1783,9 @@ export async function recordJob(
           });
           cursorMirror.pressed = false;
           if (cursorEnabled) await evalVal("window.__recordHelpers.setCursorPressed(false)");
-          await sleep(90);
+          await sleepDemo(90);
           await promoteOverlay();
-          await sleep(s.openDuration ?? 240);
+          await sleepDemo(s.openDuration ?? 240);
 
           const optRect = await evalVal<ResolvedRect | null>(
             `window.__recordHelpers.getOptionRect(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify({
@@ -1599,7 +1796,7 @@ export async function recordJob(
 
           if (optRect) {
             await moveCursorTo(optRect.x, optRect.y, s.optionMoveDuration ?? 320);
-            await sleep(s.optionHoverDuration ?? 180);
+            await sleepDemo(s.optionHoverDuration ?? 180);
 
             cursorMirror.pressed = true;
             if (cursorEnabled) {
@@ -1613,7 +1810,7 @@ export async function recordJob(
               buttons: 1,
               clickCount: 1,
             });
-            await sleep(60);
+            await sleepDemo(60);
             await send("Input.dispatchMouseEvent", {
               type: "mouseReleased",
               x: optRect.x,
@@ -1637,7 +1834,7 @@ export async function recordJob(
           if (cursorEnabled) {
             cursorMirror.pressed = true;
             await evalVal("window.__recordHelpers.setCursorPressed(true)");
-            await sleep(80);
+            await sleepDemo(80);
           }
           const ok = await evalVal<boolean>(
             `window.__recordHelpers.selectOption(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify({
@@ -1659,7 +1856,7 @@ export async function recordJob(
         if (cursorEnabled) {
           await setPointerState(prevPointer);
         }
-        await sleep(s.duration ?? 350);
+        await sleepDemo(s.duration ?? 350);
       } else if (action === "key") {
         const s = rawStep as Extract<
           typeof rawStep,
@@ -1676,13 +1873,13 @@ export async function recordJob(
           const holdMs = r < repeat - 1 ? repeatDelay : (s.duration ?? 360);
           if (showHud) {
             const hudVisibleMs = Math.max(140, Math.round(holdMs * 0.78));
-            await sleep(hudVisibleMs);
+            await sleepDemo(hudVisibleMs);
             await evalVal("window.__recordHelpers.setKeyHud(null)");
             if (holdMs > hudVisibleMs) {
-              await sleep(holdMs - hudVisibleMs);
+              await sleepDemo(holdMs - hudVisibleMs);
             }
           } else {
-            await sleep(holdMs);
+            await sleepDemo(holdMs);
           }
         }
       } else if (action === "scroll") {
@@ -1691,7 +1888,7 @@ export async function recordJob(
         const frame = s.frame ?? null;
         const axis = s.axis ?? defaultAxis;
         const keepSnap = Boolean(s.keepSnap);
-        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+        const easingName = s.easing ?? "easeInOutCubic";
 
         if (typeof s.selector === "string" && s.selector.trim()) {
           const elSelector = s.selector.trim();
@@ -1717,14 +1914,10 @@ export async function recordJob(
           }
 
           try {
-            await animateOver(s.duration ?? 1200, async (rawT) => {
-              const t = easingFn(rawT);
-              const curX = elTarget.startX + (elTarget.endX - elTarget.startX) * t;
-              const curY = elTarget.startY + (elTarget.endY - elTarget.startY) * t;
-              await evalVal(
-                `window.__recordHelpers.setScrollOffsets(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${curX}, ${curY}, ${JSON.stringify(elSelector)})`
-              );
-            });
+            await evalVal(
+              `window.__recordHelpers.animateScrollOffsets(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(elSelector)}, ${elTarget.startX}, ${elTarget.startY}, ${elTarget.endX}, ${elTarget.endY}, ${scaleMs(s.duration ?? 1200)}, ${JSON.stringify(easingName)})`,
+              true
+            );
           } finally {
             if (snapHandle !== null) {
               await evalVal(
@@ -1761,12 +1954,10 @@ export async function recordJob(
           }
 
           try {
-            await animateOver(s.duration ?? 1200, async (rawT) => {
-              const pos = startPos + (endPos - startPos) * easingFn(rawT);
-              await evalVal(
-                `window.__recordHelpers.setScrollPosition(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${pos})`
-              );
-            });
+            await evalVal(
+              `window.__recordHelpers.animateScrollPosition(${JSON.stringify(target)}, ${JSON.stringify(frame)}, ${JSON.stringify(axis)}, ${startPos}, ${endPos}, ${scaleMs(s.duration ?? 1200)}, ${JSON.stringify(easingName)})`,
+              true
+            );
           } finally {
             if (snapHandle !== null) {
               await evalVal(
@@ -1776,7 +1967,7 @@ export async function recordJob(
           }
         }
         if (s.releaseDuration && s.releaseDuration > 0) {
-          await sleep(s.releaseDuration);
+          await sleepDemo(s.releaseDuration);
         }
       } else if (action === "wheel") {
         const s = rawStep as Extract<typeof rawStep, { action: "wheel" }>;
@@ -1801,20 +1992,32 @@ export async function recordJob(
         const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
         let prevT = 0;
 
-        await animateOver(s.duration ?? 800, async (rawT) => {
-          const curT = easingFn(rawT);
-          const stepDx = (curT - prevT) * totalDx;
-          const stepDy = (curT - prevT) * totalDy;
-          prevT = curT;
+        const wheelPipeline = createPipelinedDispatcher(3);
+        try {
+          await animateOver(
+            scaleMs(s.duration ?? 800),
+            async (rawT) => {
+              const curT = easingFn(rawT);
+              const stepDx = (curT - prevT) * totalDx;
+              const stepDy = (curT - prevT) * totalDy;
+              prevT = curT;
 
-          await send("Input.dispatchMouseEvent", {
-            type: "mouseWheel",
-            x: pt.x,
-            y: pt.y,
-            deltaX: stepDx,
-            deltaY: stepDy,
-          });
-        });
+              await wheelPipeline.dispatch(() =>
+                send("Input.dispatchMouseEvent", {
+                  type: "mouseWheel",
+                  x: pt.x,
+                  y: pt.y,
+                  deltaX: stepDx,
+                  deltaY: stepDy,
+                })
+              );
+            },
+            inputStepMs
+          );
+          await wheelPipeline.flush();
+        } finally {
+          await wheelPipeline.flush().catch(() => {});
+        }
       } else if (action === "resize") {
         const s = rawStep as Extract<typeof rawStep, { action: "resize" }>;
         if (typeof s.selector !== "string" || !s.selector.trim()) {
@@ -1834,7 +2037,7 @@ export async function recordJob(
         const hasTargetH = s.height !== undefined;
         const targetW = hasTargetW ? Number(s.width) : null;
         const targetH = hasTargetH ? Number(s.height) : null;
-        const easingFn = EASINGS[s.easing ?? "easeInOutCubic"];
+        const easingName = s.easing ?? "easeInOutCubic";
 
         const prevPointer = cursorMirror.type;
         if (cursorEnabled) {
@@ -1844,39 +2047,21 @@ export async function recordJob(
           await evalVal("window.__recordHelpers.setCursorPressed(true)");
         }
 
-        await animateOver(s.duration ?? 900, async (rawT) => {
-          const t = easingFn(rawT);
-          const curW = targetW !== null ? startW + (targetW - startW) * t : null;
-          const curH = targetH !== null ? startH + (targetH - startH) * t : null;
-          await evalVal(
-            `window.__recordHelpers.setElementSize(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${curW}, ${curH})`
-          );
-          if (cursorEnabled) {
-            const curRect = await evalVal<ResolvedRect | null>(
-              `window.__recordHelpers.getRect(${JSON.stringify(s.selector)}, ${JSON.stringify({
-                frame: s.frame ?? null,
-                anchor: "bottom-right",
-                offsetX: -6,
-                offsetY: -6,
-                scrollIntoView: false,
-              })})`
-            );
-            if (curRect) {
-              cursorMirror.x = curRect.x;
-              cursorMirror.y = curRect.y;
-              await evalVal(
-                `window.__recordHelpers.setCursor(${curRect.x}, ${curRect.y}, true)`
-              );
-            }
-          }
-        });
+        const endPos = await evalVal<{ x: number; y: number } | null>(
+          `window.__recordHelpers.animateElementSize(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${startW}, ${JSON.stringify(targetW)}, ${startH}, ${JSON.stringify(targetH)}, ${scaleMs(s.duration ?? 900)}, ${JSON.stringify(easingName)}, ${JSON.stringify(cursorEnabled)})`,
+          true
+        );
+        if (endPos) {
+          cursorMirror.x = endPos.x;
+          cursorMirror.y = endPos.y;
+        }
 
         cursorMirror.pressed = false;
         if (cursorEnabled) {
           await evalVal("window.__recordHelpers.setCursorPressed(false)");
           await setPointerState(prevPointer);
         }
-        await sleep(s.releaseDuration ?? 180);
+        await sleepDemo(s.releaseDuration ?? 180);
       } else if (action === "setColorScheme") {
         const s = rawStep as Extract<typeof rawStep, { action: "setColorScheme" }>;
         const value = s.value === "dark" ? "dark" : "light";
@@ -1886,7 +2071,7 @@ export async function recordJob(
             { name: "prefers-reduced-motion", value: reducedMotion },
           ],
         });
-        await sleep(s.duration ?? 400);
+        await sleepDemo(s.duration ?? 400);
       } else if (action === "eval") {
         const s = rawStep as Extract<typeof rawStep, { action: "eval" }>;
         if (typeof s.expression !== "string") {
@@ -1898,17 +2083,20 @@ export async function recordJob(
           true
         ).catch(() => {});
         if (s.duration && s.duration > 0) {
-          await sleep(s.duration);
+          await sleepDemo(s.duration);
         }
       }
       finishStep();
     }
 
-    await sleep(80);
+    await sleepDemo(80);
     await evalVal(
       "window.__recordHelpers && window.__recordHelpers.stopHeartbeat()"
     ).catch(() => {});
-    const totalDurationSec = Math.max(0.5, (performance.now() - tStartPerf) / 1000);
+    const totalDurationSec = Math.max(
+      0.5,
+      ((performance.now() - tStartPerf) / 1000) * captureSpeed
+    );
     recordingActive = false;
     await send("Page.stopScreencast").catch(() => {});
 
@@ -1917,26 +2105,29 @@ export async function recordJob(
 
     const totalOutputFrames = Math.max(1, Math.round(totalDurationSec * fps));
     const durationSec = (totalOutputFrames / fps).toFixed(1);
+    const speedTag = captureSpeed < 1 ? `, ${captureSpeed}× capture` : "";
     progress.completePhase(
       "record",
-      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${totalOutputFrames} frames, ${rawFrames.length} raw)`
+      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${totalOutputFrames} frames, ${rawFrames.length} raw${speedTag})`
     );
 
-    const frameSequence: Buffer[] = new Array(totalOutputFrames);
-    let srcIdx = 0;
-
-    for (let k = 0; k < totalOutputFrames; k++) {
-      const targetT = k / fps;
-      while (
-        srcIdx + 1 < rawFrames.length &&
-        rawFrames[srcIdx + 1].t <= targetT
-      ) {
-        srcIdx++;
+    const sampledRaw = resampleFramesToCfr(rawFrames, totalOutputFrames, fps);
+    const decodeCache = new Map<RawFrameData, Buffer>();
+    const decodeFrame = (data: RawFrameData): Buffer => {
+      if (Buffer.isBuffer(data)) return data;
+      let buf = decodeCache.get(data);
+      if (!buf) {
+        buf = Buffer.from(data, "base64");
+        decodeCache.set(data, buf);
       }
-      frameSequence[k] = rawFrames[srcIdx].buf;
-    }
+      return buf;
+    };
+    const frameSequence: Buffer[] = sampledRaw.map(decodeFrame);
 
-    const firstOutputBuf = frameSequence[0] || rawFrames[0].buf;
+    const firstOutputBuf = frameSequence[0] || decodeFrame(rawFrames[0].frame);
+    const posterSourceBuf = explicitPosterData
+      ? decodeFrame(explicitPosterData)
+      : firstOutputBuf;
 
     if (options.keepFrames) {
       const parsedOut = path.parse(outPaths.mp4Path);
@@ -1975,7 +2166,7 @@ export async function recordJob(
       outputHeight,
       screencastFormat,
       frameSequence,
-      posterSourceBuf: explicitPosterBuf || firstOutputBuf,
+      posterSourceBuf,
       tmpDir,
       mp4Path: outPaths.mp4Path,
       av1Path: outPaths.av1Path,
@@ -1985,7 +2176,7 @@ export async function recordJob(
       onStageComplete: (stage, summary) => progress.completePhase(stage, summary),
     });
 
-    const rawMeta = await sharp(rawFrames[0].buf).metadata();
+    const rawMeta = await sharp(decodeFrame(rawFrames[0].frame)).metadata();
     const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
     const posterSummary =
       posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";

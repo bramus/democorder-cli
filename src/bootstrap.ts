@@ -16,6 +16,7 @@ export interface BootstrapOptions {
   interceptAlert: boolean;
   alertOrigin: string;
   scrollbarTarget: boolean | string;
+  captureSpeed?: number;
 }
 
 /**
@@ -45,8 +46,48 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     const ALERT_ORIGIN = ${JSON.stringify(opts.alertOrigin || "chrome.dev")};
     const SCROLLBAR_TARGET = ${JSON.stringify(opts.scrollbarTarget ?? false)};
     const SHOW_SCROLLBAR = Boolean(SCROLLBAR_TARGET);
+    const CAPTURE_SPEED = ${JSON.stringify(
+      typeof opts.captureSpeed === "number" && Number.isFinite(opts.captureSpeed) && opts.captureSpeed > 0
+        ? Math.min(1, opts.captureSpeed)
+        : 1
+    )};
     const SVG_NS = "http://www.w3.org/2000/svg";
     const CURSOR_SHAPES = ${JSON.stringify(CURSOR_SHAPES)};
+    const EASINGS = {
+      linear: (t) => t,
+      easeInOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+      easeInOutQuad: (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2),
+      easeOutCubic: (t) => 1 - Math.pow(1 - t, 3),
+      easeInCubic: (t) => t * t * t,
+      easeOutQuad: (t) => 1 - (1 - t) * (1 - t),
+      easeInQuad: (t) => t * t,
+    };
+
+    function runRafAnimation(durationMs, easingName, onFrame) {
+      const ease = EASINGS[easingName] || EASINGS.easeInOutCubic;
+      const dur = Math.max(1, Number(durationMs) || 1);
+      return new Promise((resolve) => {
+        const start = performance.now();
+        let finished = false;
+        let timerId = 0;
+        const step = () => {
+          if (finished) return;
+          clearTimeout(timerId);
+          const elapsed = performance.now() - start;
+          const rawT = Math.min(1, elapsed / dur);
+          onFrame(ease(rawT), rawT);
+          if (rawT >= 1) {
+            finished = true;
+            resolve();
+          } else {
+            timerId = setTimeout(step, 50);
+            requestAnimationFrame(step);
+          }
+        };
+        timerId = setTimeout(step, 50);
+        requestAnimationFrame(step);
+      });
+    }
 
     let cursorState = {
       x: INITIAL_CURSOR.x,
@@ -520,7 +561,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         clearTimeout(scrollbarIdleTimer);
         scrollbarIdleTimer = setTimeout(() => {
           if (scrollbarEl) scrollbarEl.dataset.scrolling = "false";
-        }, 180);
+        }, Math.round(180 / CAPTURE_SPEED));
       }
       lastObservedScrollY = y;
     }
@@ -532,6 +573,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
 
     let renderedCursorType = null;
     let currentHotspot = { hx: 4, hy: 2 };
+    let autoTrackPointer = false;
 
     function renderCursorState() {
       if (!CURSOR_ENABLED || !cursorEl || !cursorSvgWrap) return;
@@ -554,6 +596,24 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         "px, " +
         (cursorState.y - currentHotspot.hy).toFixed(1) +
         "px, 0)";
+    }
+
+    if (CURSOR_ENABLED) {
+      const onAutoTrackPointer = (e) => {
+        if (!autoTrackPointer) return;
+        const x = e.clientX;
+        const y = e.clientY;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        ensureOverlayDom();
+        cursorState.x = x;
+        cursorState.y = y;
+        cursorState.visible = cursorState.type !== "none";
+        renderCursorState();
+      };
+      window.addEventListener("pointermove", onAutoTrackPointer, {
+        capture: true,
+        passive: true,
+      });
     }
 
     function queryDeep(selector, frameSelector) {
@@ -1359,7 +1419,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       setScrollPosition(targetSelector, frameSelector, axis, posPx) {
         const m = getScrollMetrics(targetSelector, frameSelector, axis);
         if (!m || m.maxRange === 0) return false;
-        const clamped = Math.round(Math.max(0, Math.min(m.maxRange, posPx)));
+        const clamped = Math.max(0, Math.min(m.maxRange, posPx));
         if (m.isHorizontal) {
           if (m.isRoot) m.win.scrollTo({ left: clamped, behavior: "instant" });
           else m.el.scrollTo({ left: clamped, behavior: "instant" });
@@ -1377,8 +1437,8 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         const isRoot = isRootEl(el, doc);
         const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
         const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
-        const left = Math.round(Math.max(0, Math.min(maxX, Number(leftPx) || 0)));
-        const top = Math.round(Math.max(0, Math.min(maxY, Number(topPx) || 0)));
+        const left = Math.max(0, Math.min(maxX, Number(leftPx) || 0));
+        const top = Math.max(0, Math.min(maxY, Number(topPx) || 0));
         if (isRoot) {
           win.scrollTo({ left, top, behavior: "instant" });
         } else if (typeof el.scrollTo === "function") {
@@ -1389,6 +1449,170 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         }
         updateDocumentScrollbar();
         return true;
+      },
+      hasIframes() {
+        return Boolean(document.querySelector("iframe"));
+      },
+      setAutoTrackPointer(enabled) {
+        autoTrackPointer = Boolean(enabled);
+      },
+      animateCursor(startX, startY, endX, endY, durationMs, easingName) {
+        ensureOverlayDom();
+        return runRafAnimation(durationMs, easingName, (t) => {
+          cursorState.x = startX + (endX - startX) * t;
+          cursorState.y = startY + (endY - startY) * t;
+          cursorState.visible = cursorState.type !== "none";
+          renderCursorState();
+        });
+      },
+      animateClickRing(x, y, durationMs) {
+        ensureOverlayDom();
+        if (!ringEl) return Promise.resolve();
+        return runRafAnimation(durationMs, "linear", (_eased, rawT) => {
+          if (rawT <= 0 || rawT >= 1) {
+            ringEl.style.opacity = "0";
+            return;
+          }
+          const eased = 1 - Math.pow(1 - rawT, 2);
+          ringEl.style.opacity = String((1 - rawT * rawT).toFixed(2));
+          ringEl.style.transform =
+            "translate3d(" +
+            x.toFixed(1) +
+            "px, " +
+            y.toFixed(1) +
+            "px, 0) scale(" +
+            (0.35 + eased * 1.2).toFixed(2) +
+            ")";
+        }).then(() => {
+          if (ringEl) ringEl.style.opacity = "0";
+        });
+      },
+      animateScrollPosition(targetSelector, frameSelector, axis, startPos, endPos, durationMs, easingName) {
+        const m = getScrollMetrics(targetSelector, frameSelector, axis);
+        if (!m || m.maxRange === 0) return Promise.resolve(false);
+        const { el, win, isRoot, isHorizontal, maxRange } = m;
+        return runRafAnimation(durationMs, easingName, (t) => {
+          const clamped = Math.max(0, Math.min(maxRange, startPos + (endPos - startPos) * t));
+          if (isHorizontal) {
+            if (isRoot) win.scrollTo({ left: clamped, behavior: "instant" });
+            else el.scrollTo({ left: clamped, behavior: "instant" });
+          } else {
+            if (isRoot) win.scrollTo({ top: clamped, behavior: "instant" });
+            else el.scrollTo({ top: clamped, behavior: "instant" });
+          }
+          updateDocumentScrollbar();
+        }).then(() => true);
+      },
+      animateScrollOffsets(targetSelector, frameSelector, elementSelector, startX, startY, endX, endY, durationMs, easingName) {
+        const found = detectScroller(targetSelector, frameSelector, elementSelector);
+        if (!found || !found.el) return Promise.resolve(false);
+        const { el, doc, win } = found;
+        const isRoot = isRootEl(el, doc);
+        const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+        const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+        return runRafAnimation(durationMs, easingName, (t) => {
+          const left = Math.max(0, Math.min(maxX, startX + (endX - startX) * t));
+          const top = Math.max(0, Math.min(maxY, startY + (endY - startY) * t));
+          if (isRoot) {
+            win.scrollTo({ left, top, behavior: "instant" });
+          } else if (typeof el.scrollTo === "function") {
+            el.scrollTo({ left, top, behavior: "instant" });
+          } else {
+            el.scrollLeft = left;
+            el.scrollTop = top;
+          }
+          updateDocumentScrollbar();
+        }).then(() => true);
+      },
+      animateRangeInput(
+        selector,
+        frameSelector,
+        startVal,
+        targetVal,
+        min,
+        max,
+        stepInc,
+        trackLeft,
+        trackWidth,
+        cy,
+        durationMs,
+        easingName,
+        updateCursor
+      ) {
+        const found = queryDeep(selector, frameSelector);
+        if (!found || !found.el) return Promise.resolve(null);
+        const { el } = found;
+        const span = Math.max(1e-6, max - min);
+        const valueToX = (v) => trackLeft + ((v - min) / span) * trackWidth;
+        const EventCtor = el.ownerDocument?.defaultView?.Event || Event;
+        let lastX = valueToX(startVal);
+        let lastVal = null;
+        return runRafAnimation(durationMs, easingName, (t) => {
+          const rawVal = startVal + (targetVal - startVal) * t;
+          const quantized = min + Math.round((rawVal - min) / stepInc) * stepInc;
+          const clamped = Math.max(min, Math.min(max, Number(quantized.toFixed(4))));
+          if (clamped !== lastVal) {
+            lastVal = clamped;
+            el.value = String(clamped);
+            el.dispatchEvent(new EventCtor("input", { bubbles: true, composed: true }));
+          }
+          lastX = valueToX(clamped);
+          if (updateCursor && CURSOR_ENABLED) {
+            ensureOverlayDom();
+            cursorState.x = lastX;
+            cursorState.y = cy;
+            cursorState.visible = cursorState.type !== "none";
+            renderCursorState();
+          }
+        }).then(() => {
+          el.value = String(targetVal);
+          el.dispatchEvent(new EventCtor("input", { bubbles: true, composed: true }));
+          el.dispatchEvent(new EventCtor("change", { bubbles: true, composed: true }));
+          lastX = valueToX(targetVal);
+          if (updateCursor && CURSOR_ENABLED) {
+            cursorState.x = lastX;
+            cursorState.y = cy;
+            renderCursorState();
+          }
+          return { x: lastX, y: cy };
+        });
+      },
+      animateElementSize(
+        selector,
+        frameSelector,
+        startW,
+        targetW,
+        startH,
+        targetH,
+        durationMs,
+        easingName,
+        trackCursor
+      ) {
+        const found = queryDeep(selector, frameSelector);
+        if (!found || !found.el) return Promise.resolve(null);
+        const { el, offsetX, offsetY } = found;
+        let lastPos = null;
+        return runRafAnimation(durationMs, easingName, (t) => {
+          if (targetW !== null) {
+            const curW = startW + (targetW - startW) * t;
+            el.style.inlineSize = curW.toFixed(1) + "px";
+          }
+          if (targetH !== null) {
+            const curH = startH + (targetH - startH) * t;
+            el.style.blockSize = curH.toFixed(1) + "px";
+          }
+          if (trackCursor && CURSOR_ENABLED) {
+            const r = el.getBoundingClientRect();
+            const cx = r.left + offsetX + r.width - 6;
+            const cy = r.top + offsetY + r.height - 6;
+            lastPos = { x: cx, y: cy };
+            ensureOverlayDom();
+            cursorState.x = cx;
+            cursorState.y = cy;
+            cursorState.visible = cursorState.type !== "none";
+            renderCursorState();
+          }
+        }).then(() => lastPos);
       },
       nudgeRepaint() {
         ensureOverlayDom();

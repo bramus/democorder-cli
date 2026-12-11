@@ -59,6 +59,7 @@ democorder recordings/*.recording.json -o ./out/ --concurrency 4
 | `--no-poster` | Skip companion `.avif` poster generation. |
 | `--dry-run` | Validate `recording.json` file(s) and resolved URLs without launching Chrome. |
 | `--keep-frames` | Save resampled frames alongside output for debugging. |
+| `--capture-speed <n>` | Record at reduced playback speed (`0.1`–`1`, default: `1`) and resample back to 1× real-time (e.g. `0.5` for smoother 60 fps / high-DPI captures). |
 | `--chrome <path>` | Custom Chrome/Chromium binary (or `CHROME_BIN`). |
 | `--ffmpeg <path>` | Custom `ffmpeg` binary (or `FFMPEG_BIN`). |
 | `--concurrency <n>` | Parallel recordings when passing multiple JSON files (`1`–`8`, default: `1`). |

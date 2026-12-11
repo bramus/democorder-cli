@@ -10,7 +10,9 @@ import { promisify } from "node:util";
 import {
   buildPathsInDir,
   buildRemoteFetchUrl,
+  DEFAULT_SCREENCAST_QUALITY,
   loadRecordingJsonFile,
+  resampleFramesToCfr,
   resolveJobOutputPaths,
 } from "../dist/cli/recorder.js";
 
@@ -211,9 +213,91 @@ describe("democorder remote URL support", () => {
     assert.match(stdout, /All recording sources are valid/);
   });
 
-  it("documents --verbose and --quiet flags in --help output", async () => {
+  it("documents --verbose, --quiet, and --capture-speed flags in --help output", async () => {
     const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
     assert.match(stdout, /--verbose/);
     assert.match(stdout, /-q, --quiet/);
+    assert.match(stdout, /--capture-speed/);
+  });
+
+  it("validates --capture-speed bounds and accepts valid values in --dry-run", async () => {
+    const localJson = path.join(tmpDir, "speed-demo.recording.json");
+    await fsp.writeFile(localJson, JSON.stringify(SAMPLE_RECORDING), "utf8");
+
+    const ok = await execFileAsync(process.execPath, [
+      CLI_BIN,
+      "--dry-run",
+      "--capture-speed",
+      "0.5",
+      localJson,
+    ]);
+    assert.match(ok.stdout, /All recording sources are valid/);
+
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          CLI_BIN,
+          "--dry-run",
+          "--capture-speed",
+          "2",
+          localJson,
+        ]),
+      /Invalid --capture-speed/
+    );
+
+    await assert.rejects(
+      () =>
+        execFileAsync(process.execPath, [
+          CLI_BIN,
+          "--dry-run",
+          "--capture-speed=0.05",
+          localJson,
+        ]),
+      /Invalid --capture-speed/
+    );
+  });
+
+  it("resamples raw frames onto CFR timeline using bounded nearest-neighbor without premature jumps", () => {
+    assert.equal(DEFAULT_SCREENCAST_QUALITY, 88);
+
+    // Slightly late 60fps frames (+0.4ms past each slot) should still map 1:1
+    const slightlyLate = [
+      { t: 0.0, frame: "f0" },
+      { t: 0.0171, frame: "f1" },
+      { t: 0.0338, frame: "f2" },
+      { t: 0.0504, frame: "f3" },
+    ];
+    assert.deepEqual(resampleFramesToCfr(slightlyLate, 4, 60), [
+      "f0",
+      "f1",
+      "f2",
+      "f3",
+    ]);
+
+    // Oversampled frames (e.g. from 0.5x capture) pick the closest frame to each 60fps slot
+    const oversampled = [
+      { t: 0.0, frame: "a" },
+      { t: 0.008, frame: "b" },
+      { t: 0.0165, frame: "c" },
+      { t: 0.025, frame: "d" },
+      { t: 0.033, frame: "e" },
+    ];
+    assert.deepEqual(resampleFramesToCfr(oversampled, 3, 60), ["a", "c", "e"]);
+
+    // Large static gap: future frame should NOT jump ahead more than half a frame early
+    const withGap = [
+      { t: 0.0, frame: "before" },
+      { t: 0.1, frame: "after" },
+    ];
+    // At 60fps: k=0..5 -> 0.000, 0.0167, 0.0333, 0.0500, 0.0667, 0.0833, 0.1000
+    assert.deepEqual(resampleFramesToCfr(withGap, 7, 60), [
+      "before",
+      "before",
+      "before",
+      "before",
+      "before",
+      "before",
+      "after",
+    ]);
   });
 });
