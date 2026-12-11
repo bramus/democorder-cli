@@ -1,8 +1,5 @@
 #!/usr/bin/env node
 /**
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- *
  * CLI video recorder for portable `recording.json` files.
  */
 

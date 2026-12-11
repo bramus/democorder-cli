@@ -44,4 +44,4 @@ npx democorder https://gist.githubusercontent.com/<user>/<gist-id>/raw/demo.reco
 
 ## License
 
-Apache-2.0
+MIT

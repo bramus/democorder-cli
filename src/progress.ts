@@ -1,7 +1,4 @@
 /**
- * Copyright 2026 Google LLC
- * SPDX-License-Identifier: Apache-2.0
- *
  * Zero-dependency terminal progress reporting for democorder-cli.
  * Supports animated TTY progress (single-job phase breakdown and multi-worker
  * live status lines) as well as clean plain-text milestones for non-TTY/CI.

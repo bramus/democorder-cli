@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "🌸 The Democorder CLI — Reproducible web demo recordings via headless Chrome CDP.",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "bin": {
     "democorder": "./dist/index.js",
     "democorder-cli": "./dist/index.js"
