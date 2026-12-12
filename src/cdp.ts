@@ -262,7 +262,6 @@ export async function launchChrome(
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",
-    "--disable-frame-rate-limit",
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     "--remote-allow-origins=*",
