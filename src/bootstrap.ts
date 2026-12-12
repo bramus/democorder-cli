@@ -107,6 +107,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     let scrollbarThumbEl = null;
     let scrollbarIdleTimer = 0;
     let lastObservedScrollY = -1;
+    let lastScrollbarKey = "";
     let heartbeatEl = null;
     let heartbeatRafId = 0;
     let heartbeatTick = false;
@@ -530,20 +531,20 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       if (!SHOW_SCROLLBAR || !scrollbarEl || !scrollbarThumbEl || !scrollbarEl.isConnected) return;
       const info = resolveScrollbarTarget();
       if (!info || info.trackHeight < 20) {
-        scrollbarEl.dataset.visible = "false";
+        if (lastScrollbarKey !== "hidden") {
+          scrollbarEl.dataset.visible = "false";
+          lastScrollbarKey = "hidden";
+        }
         return;
       }
       const maxScroll = info.scrollH - info.clientH;
       if (maxScroll <= 1) {
-        scrollbarEl.dataset.visible = "false";
+        if (lastScrollbarKey !== "hidden") {
+          scrollbarEl.dataset.visible = "false";
+          lastScrollbarKey = "hidden";
+        }
         return;
       }
-      scrollbarEl.dataset.visible = "true";
-      scrollbarEl.style.left = info.trackLeft.toFixed(2) + "px";
-      scrollbarEl.style.top = info.trackTop.toFixed(2) + "px";
-      scrollbarEl.style.height = info.trackHeight.toFixed(2) + "px";
-      scrollbarEl.style.borderTopRightRadius = info.radiusTR.toFixed(1) + "px";
-      scrollbarEl.style.borderBottomRightRadius = info.radiusBR.toFixed(1) + "px";
 
       const pad = 3;
       const trackH = Math.max(1, info.trackHeight - pad * 2);
@@ -554,8 +555,27 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       const y = info.scrollTop;
       const progress = Math.max(0, Math.min(1, y / maxScroll));
       const thumbY = pad + progress * (trackH - thumbH);
-      scrollbarThumbEl.style.height = thumbH + "px";
-      scrollbarThumbEl.style.transform = "translate3d(0, " + thumbY.toFixed(2) + "px, 0)";
+
+      const leftStr = info.trackLeft.toFixed(2);
+      const topStr = info.trackTop.toFixed(2);
+      const heightStr = info.trackHeight.toFixed(2);
+      const trStr = info.radiusTR.toFixed(1);
+      const brStr = info.radiusBR.toFixed(1);
+      const thumbYStr = thumbY.toFixed(2);
+      const nextKey =
+        leftStr + "|" + topStr + "|" + heightStr + "|" + trStr + "|" + brStr + "|" + thumbH + "|" + thumbYStr;
+
+      if (nextKey !== lastScrollbarKey) {
+        lastScrollbarKey = nextKey;
+        scrollbarEl.dataset.visible = "true";
+        scrollbarEl.style.left = leftStr + "px";
+        scrollbarEl.style.top = topStr + "px";
+        scrollbarEl.style.height = heightStr + "px";
+        scrollbarEl.style.borderTopRightRadius = trStr + "px";
+        scrollbarEl.style.borderBottomRightRadius = brStr + "px";
+        scrollbarThumbEl.style.height = thumbH + "px";
+        scrollbarThumbEl.style.transform = "translate3d(0, " + thumbYStr + "px, 0)";
+      }
       if (lastObservedScrollY >= 0 && Math.abs(y - lastObservedScrollY) > 0.5) {
         scrollbarEl.dataset.scrolling = "true";
         clearTimeout(scrollbarIdleTimer);
@@ -1623,13 +1643,9 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       },
       startHeartbeat() {
         ensureOverlayDom();
-        if (heartbeatRafId) return;
+        if (!SHOW_SCROLLBAR || heartbeatRafId) return;
         const tick = () => {
           heartbeatRafId = requestAnimationFrame(tick);
-          if (heartbeatEl && heartbeatEl.isConnected) {
-            heartbeatTick = !heartbeatTick;
-            heartbeatEl.style.opacity = heartbeatTick ? "0.004" : "0.002";
-          }
           updateDocumentScrollbar();
         };
         heartbeatRafId = requestAnimationFrame(tick);

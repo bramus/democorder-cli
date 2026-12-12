@@ -78,8 +78,8 @@ Records scripted, real-time 1x demo videos from portable recording.json files
 or remote http(s):// JSON URLs (such as GitHub Gist raw links).
 Reads the target "url" field stored in each JSON file (auto-converting
 CodePen 2.0 URLs to *.codepen.dev), runs the scripted interactions in headless
-Chrome via CDP, resamples frames onto a constant-frame-rate timeline, and
-outputs H.264 .mp4, optional AV1 -av1.mp4, and an .avif poster image.
+Chrome 153+ via native CDP Page.startScreenRecording, and outputs H.264 .mp4,
+optional AV1 -av1.mp4, and an .avif poster image.
 
 Options:
   -o, --out <path>       Output .mp4 file path (single JSON) or output directory
@@ -91,11 +91,11 @@ Options:
   --no-av1               Skip generating companion -av1.mp4 video
   --no-poster            Skip generating companion .avif poster image
   --dry-run              Validate JSON source(s) and resolved URLs without recording
-  --keep-frames          Keep captured frames next to output video (debug)
+  --keep-frames          Extract CFR PNG frames next to output video (debug)
   --capture-speed <n|auto>
-                         Record at reduced speed (0.1–1) and resample back to 1x,
-                         or "auto" (default: 0.5 for >30fps, 1 otherwise)
-  --chrome <path>        Path to Chrome binary (defaults to CHROME_BIN or auto-detect)
+                         Record at reduced speed (0.1–1) and speed back up to 1x
+                         during encode (default: 1 / real-time)
+  --chrome <path>        Path to Chrome 153+ binary (defaults to CHROME_BIN or auto-detect)
   --ffmpeg <path>        Path to ffmpeg binary (defaults to FFMPEG_BIN or auto-detect)
   --concurrency <n>      Parallel recordings for multiple files (1–8, default: 1)
   --verbose              Log each individual step and detailed progress milestones

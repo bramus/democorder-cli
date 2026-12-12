@@ -4,12 +4,12 @@
 
 Headless Chrome CDP video recorder CLI for portable `recording.json` files created with [The Democorder](https://democorder.app).
 
-Reads the target `"url"` stored in each recording JSON (auto-converting CodePen 2.0 URLs to `*.codepen.dev`), runs the scripted interactions in headless Chrome, and outputs an H.264 `.mp4`, a companion AV1 `-av1.mp4` (when supported by `ffmpeg`), and an `.avif` poster image.
+Reads the target `"url"` stored in each recording JSON (auto-converting CodePen 2.0 URLs to `*.codepen.dev`), runs the scripted interactions in headless Chrome 153+ via native CDP `Page.startScreenRecording`, and outputs an H.264 `.mp4`, a companion AV1 `-av1.mp4` (when supported by `ffmpeg`), and an `.avif` poster image.
 
 ## Requirements
 
 - **Node.js** 22 or newer
-- **Google Chrome** or **Chromium** (auto-detected, or set `CHROME_BIN` / `--chrome`)
+- **Google Chrome 153+** or **Chromium 153+** (required for native CDP `Page.startScreenRecording`; auto-detected, or set `CHROME_BIN` / `--chrome`)
 - **`ffmpeg`** (auto-detected, or set `FFMPEG_BIN` / `--ffmpeg`)
 
 ## Installation
@@ -58,9 +58,9 @@ democorder recordings/*.recording.json -o ./out/ --concurrency 4
 | `--no-av1` | Skip companion `-av1.mp4` encode. |
 | `--no-poster` | Skip companion `.avif` poster generation. |
 | `--dry-run` | Validate `recording.json` file(s) and resolved URLs without launching Chrome. |
-| `--keep-frames` | Save resampled frames alongside output for debugging. |
-| `--capture-speed <n\|auto>` | Capture speed factor (`0.1`–`1`, or `auto`, default: `auto` — records at `0.5×` when `fps > 30` and `1×` otherwise, resampling back to 1× real-time). Pass `1` for demos using JS timers or `<video>`. |
-| `--chrome <path>` | Custom Chrome/Chromium binary (or `CHROME_BIN`). |
+| `--keep-frames` | Extract CFR PNG frames next to output video for debugging. |
+| `--capture-speed <n\|auto>` | Capture speed factor (`0.1`–`1`, or `auto`, default: `1` real-time). Lower values (e.g. `0.5`) record slow-motion and speed back up to 1× during encode for ultra-heavy 3D/WebGL scenes; avoid `< 1` for demos using JS timers or `<video>`. |
+| `--chrome <path>` | Custom Chrome 153+ / Chromium 153+ binary (or `CHROME_BIN`). |
 | `--ffmpeg <path>` | Custom `ffmpeg` binary (or `FFMPEG_BIN`). |
 | `--concurrency <n>` | Parallel recordings when passing multiple JSON files (`1`–`8`, default: `1`). |
 | `--verbose` | Log each individual step and detailed progress milestones. |

@@ -1,7 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { Writable } from "node:stream";
 import sharp from "sharp";
 import { sleep } from "./cdp.js";
 import {
@@ -62,75 +61,20 @@ export function detectAv1Encoder(ffmpegBin: string): Av1Encoder {
   return null;
 }
 
-async function writeStreamChunk(stream: Writable, buf: Buffer): Promise<void> {
-  if (stream.destroyed || stream.writableEnded) {
-    throw new Error("Stream closed before chunk could be written");
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      stream.off("drain", onDrain);
-      stream.off("error", onError);
-      stream.off("close", onClose);
-    };
-    const onDrain = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve();
-    };
-    const onError = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    const onClose = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error("Stream closed before draining"));
-    };
-
-    stream.once("error", onError);
-    stream.once("close", onClose);
-
-    let canContinue = false;
-    try {
-      canContinue = stream.write(buf);
-    } catch (err) {
-      onError(err as Error);
-      return;
-    }
-
-    if (canContinue) {
-      if (!settled) {
-        settled = true;
-        cleanup();
-        resolve();
-      }
-    } else {
-      stream.once("drain", onDrain);
-    }
-  });
-}
-
-async function encodePipedFramesToFfmpeg(opts: {
+async function runFfmpegEncode(opts: {
   ffmpegBin: string;
   ffmpegArgs: string[];
-  frameSequence: Buffer[];
+  totalFrames: number;
   codec: "h264" | "av1";
   label: string;
   onProgress?: (info: EncodeProgressInfo) => void;
 }): Promise<void> {
   const ffmpeg = spawn(opts.ffmpegBin, opts.ffmpegArgs, {
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     shell: false,
   });
 
-  const totalFrames = opts.frameSequence.length;
-  let pipedFrames = 0;
+  const totalFrames = Math.max(1, opts.totalFrames);
   let encodedFrames = 0;
   let speed: string | null = null;
   let finalizing = false;
@@ -139,7 +83,7 @@ async function encodePipedFramesToFfmpeg(opts: {
     opts.onProgress?.({
       codec: opts.codec,
       encoderLabel: opts.label,
-      pipedFrames,
+      pipedFrames: 0,
       encodedFrames,
       totalFrames,
       speed,
@@ -159,26 +103,16 @@ async function encodePipedFramesToFfmpeg(opts: {
   });
 
   let ffmpegStderr = "";
-  let ffmpegSpawnError: Error | null = null;
-  let ffmpegStdinError: Error | null = null;
-
   const ffmpegExitPromise = new Promise<{
     code: number | null;
     signal: NodeJS.Signals | null;
   }>((resolve, reject) => {
-    ffmpeg.once("error", (err) => {
-      ffmpegSpawnError = err;
-      reject(err);
-    });
+    ffmpeg.once("error", reject);
     ffmpeg.once("close", (code, signal) => {
       resolve({ code, signal });
     });
   });
-  ffmpegExitPromise.catch(() => {});
 
-  ffmpeg.stdin.on("error", (err) => {
-    ffmpegStdinError = err;
-  });
   ffmpeg.stdout.on("data", (chunk: Buffer) => {
     progressParser.push(chunk.toString("utf8"));
   });
@@ -189,36 +123,13 @@ async function encodePipedFramesToFfmpeg(opts: {
   emitProgress();
 
   try {
-    const bufferReportStep = Math.max(1, Math.floor(totalFrames / 20));
-    for (let k = 0; k < totalFrames; k++) {
-      if (ffmpegSpawnError) throw ffmpegSpawnError;
-      if (ffmpegStdinError) throw ffmpegStdinError;
-      await writeStreamChunk(ffmpeg.stdin, opts.frameSequence[k]);
-      pipedFrames = k + 1;
-      if (
-        encodedFrames === 0 &&
-        (pipedFrames === 1 ||
-          pipedFrames === totalFrames ||
-          pipedFrames % bufferReportStep === 0)
-      ) {
-        emitProgress();
-      }
-    }
-
-    ffmpeg.stdin.end();
     const { code: ffmpegExit, signal: ffmpegSignal } = await ffmpegExitPromise;
     progressParser.flush();
-    if (ffmpegStdinError) {
-      throw ffmpegStdinError;
-    }
     if (ffmpegExit !== 0) {
       const status = ffmpegSignal ? `signal ${ffmpegSignal}` : `exit ${ffmpegExit}`;
       throw new Error(`ffmpeg ${opts.label} encode failed (${status}):\n${ffmpegStderr}`);
     }
   } catch (err) {
-    if (!ffmpeg.stdin.destroyed) {
-      ffmpeg.stdin.destroy();
-    }
     if (ffmpeg.exitCode === null) {
       try {
         ffmpeg.kill("SIGTERM");
@@ -232,6 +143,92 @@ async function encodePipedFramesToFfmpeg(opts: {
   }
 }
 
+export interface ExtractFramesOptions {
+  ffmpegBin: string;
+  captureMp4Path: string;
+  framesDir: string;
+  fps: number;
+  outputWidth: number;
+  outputHeight: number;
+  captureSpeed: number;
+  totalFrames: number;
+  onProgress?: (extractedFrames: number, totalFrames: number) => void;
+}
+
+/**
+ * Extracts CFR PNG frames from a captured MP4 into `framesDir` for `--keep-frames`.
+ */
+export async function extractFramesFromVideo(
+  opts: ExtractFramesOptions
+): Promise<number> {
+  await fsp.mkdir(opts.framesDir, { recursive: true });
+  const speedFilter =
+    opts.captureSpeed > 0 && opts.captureSpeed < 1
+      ? `setpts=${opts.captureSpeed}*PTS,`
+      : "";
+  const vf = `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos`;
+  const framePattern = path.join(opts.framesDir, "frame_%04d.png");
+
+  const args = [
+    "-y",
+    "-v",
+    "error",
+    "-nostats",
+    "-progress",
+    "pipe:1",
+    "-i",
+    opts.captureMp4Path,
+    "-fps_mode",
+    "cfr",
+    "-r",
+    String(opts.fps),
+    "-vf",
+    vf,
+    "-start_number",
+    "0",
+    framePattern,
+  ];
+
+  const ffmpeg = spawn(opts.ffmpegBin, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: false,
+  });
+
+  const totalFrames = Math.max(1, opts.totalFrames);
+  let extractedFrames = 0;
+  let ffmpegStderr = "";
+
+  const parser = createFfmpegProgressParser(totalFrames, (update) => {
+    extractedFrames = Math.max(extractedFrames, update.encodedFrames);
+    opts.onProgress?.(extractedFrames, totalFrames);
+  });
+
+  const exitPromise = new Promise<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>((resolve, reject) => {
+    ffmpeg.once("error", reject);
+    ffmpeg.once("close", (code, signal) => resolve({ code, signal }));
+  });
+
+  ffmpeg.stdout.on("data", (chunk: Buffer) => {
+    parser.push(chunk.toString("utf8"));
+  });
+  ffmpeg.stderr.on("data", (chunk: Buffer) => {
+    ffmpegStderr += chunk.toString();
+  });
+
+  const { code, signal } = await exitPromise;
+  parser.flush();
+  if (code !== 0) {
+    const status = signal ? `signal ${signal}` : `exit ${code}`;
+    throw new Error(`ffmpeg frame extraction failed (${status}):\n${ffmpegStderr}`);
+  }
+
+  const entries = await fsp.readdir(opts.framesDir);
+  return entries.filter((name) => name.endsWith(".png")).length;
+}
+
 export interface EncodeMediaOptions {
   ffmpegBin: string;
   av1Encoder: Av1Encoder;
@@ -240,9 +237,10 @@ export interface EncodeMediaOptions {
   fps: number;
   outputWidth: number;
   outputHeight: number;
-  screencastFormat: "jpeg" | "png";
-  frameSequence: Buffer[];
-  posterSourceBuf: Buffer;
+  captureMp4Path: string;
+  captureSpeed: number;
+  totalFrames: number;
+  posterSourceBuf: Buffer | null;
   tmpDir: string;
   mp4Path: string;
   av1Path: string;
@@ -261,22 +259,21 @@ export interface EncodeMediaResult {
 export async function encodeMediaOutputs(
   opts: EncodeMediaOptions
 ): Promise<EncodeMediaResult> {
-  const pipeInputArgs = [
+  const inputArgs = [
     "-y",
     "-v",
     "error",
     "-nostats",
     "-progress",
     "pipe:1",
-    "-f",
-    "image2pipe",
-    "-framerate",
-    String(opts.fps),
-    "-vcodec",
-    opts.screencastFormat === "png" ? "png" : "mjpeg",
     "-i",
-    "-",
+    opts.captureMp4Path,
   ];
+  const cfrArgs = ["-fps_mode", "cfr", "-r", String(opts.fps)];
+  const speedFilter =
+    opts.captureSpeed > 0 && opts.captureSpeed < 1
+      ? `setpts=${opts.captureSpeed}*PTS,`
+      : "";
   const srgbColorTags = [
     "-color_primaries",
     "bt709",
@@ -288,17 +285,18 @@ export async function encodeMediaOutputs(
     "tv",
   ];
   const h264Vf =
-    `scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
+    `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
     "format=yuv420p," +
     "setparams=color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709:range=tv";
   const av1Vf =
-    `scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
+    `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
     "format=yuv420p10le," +
     "setparams=color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709:range=tv";
 
   const tmpMp4Path = path.join(opts.tmpDir, "output.mp4");
   const ffmpegArgs = [
-    ...pipeInputArgs,
+    ...inputArgs,
+    ...cfrArgs,
     "-vf",
     h264Vf,
     "-c:v",
@@ -324,13 +322,13 @@ export async function encodeMediaOutputs(
     tmpMp4Path,
   ];
 
-  const totalFrames = opts.frameSequence.length;
+  const totalFrames = Math.max(1, opts.totalFrames);
   opts.onStageStart?.("encodeH264", `Encoding H.264 (${totalFrames} frames)...`);
 
-  await encodePipedFramesToFfmpeg({
+  await runFfmpegEncode({
     ffmpegBin: opts.ffmpegBin,
     ffmpegArgs,
-    frameSequence: opts.frameSequence,
+    totalFrames,
     codec: "h264",
     label: "H.264",
     onProgress: opts.onEncodeProgress,
@@ -349,7 +347,8 @@ export async function encodeMediaOutputs(
     const av1Args =
       opts.av1Encoder === "libsvtav1"
         ? [
-            ...pipeInputArgs,
+            ...inputArgs,
+            ...cfrArgs,
             "-vf",
             av1Vf,
             "-c:v",
@@ -367,7 +366,8 @@ export async function encodeMediaOutputs(
             tmpAv1Path,
           ]
         : [
-            ...pipeInputArgs,
+            ...inputArgs,
+            ...cfrArgs,
             "-vf",
             av1Vf,
             "-c:v",
@@ -387,10 +387,10 @@ export async function encodeMediaOutputs(
             tmpAv1Path,
           ];
 
-    await encodePipedFramesToFfmpeg({
+    await runFfmpegEncode({
       ffmpegBin: opts.ffmpegBin,
       ffmpegArgs: av1Args,
-      frameSequence: opts.frameSequence,
+      totalFrames,
       codec: "av1",
       label: av1Label,
       onProgress: opts.onEncodeProgress,

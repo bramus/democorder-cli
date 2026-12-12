@@ -2,7 +2,6 @@ import type { ChildProcess } from "node:child_process";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import sharp from "sharp";
 import {
   assertValidRecordingConfig,
   buildBaseSelectEnforcementCss,
@@ -38,9 +37,17 @@ import {
   type Waypoint,
 } from "democorder-lib";
 import { buildPageBootstrapScript, type InitialCursorState } from "./bootstrap.js";
-import { createCdpSession, launchChrome, sleep, type CdpSession } from "./cdp.js";
+import {
+  assertSupportedChromeVersion,
+  createCdpSession,
+  launchChrome,
+  MIN_CHROME_MAJOR_VERSION,
+  sleep,
+  type CdpSession,
+} from "./cdp.js";
 import {
   encodeMediaOutputs,
+  extractFramesFromVideo,
   formatBytes,
   makeEven,
   type Av1Encoder,
@@ -51,28 +58,24 @@ import {
   type JobProgressReporter,
 } from "./progress.js";
 
-export const DEFAULT_SCREENCAST_QUALITY = 88;
 export const DEFAULT_CAPTURE_SPEED = 1;
-export const AUTO_HIGH_FPS_THRESHOLD = 30;
-export const AUTO_HIGH_FPS_CAPTURE_SPEED = 0.5;
+export const SCREEN_RECORDING_IO_CHUNK_BYTES = 1024 * 1024;
 const DEFAULT_INTERP_STEP_MS = 1000 / 60;
 
 export type CaptureSpeedOption = number | "auto";
 
 /**
  * Resolves the effective capture speed factor for a recording.
- * In `"auto"` mode (default), high-framerate recordings (`fps > 30`) record at
- * `0.5x` speed and resample back to `1x` so `Page.startScreencast` has ample
- * frame headroom; recordings at `<= 30fps` record at real-time `1x`.
+ * Defaults to real-time `1x` now that native CDP `Page.startScreenRecording`
+ * captures 60fps out-of-process; callers may still pass an explicit speed in
+ * `[0.1, 1]` for ultra-heavy pages that need extra frame headroom.
  */
 export function resolveCaptureSpeed(
   requested: CaptureSpeedOption | undefined,
-  fps: number
+  _fps?: number
 ): number {
   if (requested === undefined || requested === "auto") {
-    return fps > AUTO_HIGH_FPS_THRESHOLD
-      ? AUTO_HIGH_FPS_CAPTURE_SPEED
-      : DEFAULT_CAPTURE_SPEED;
+    return DEFAULT_CAPTURE_SPEED;
   }
   if (typeof requested === "number" && Number.isFinite(requested) && requested > 0) {
     return Math.max(0.1, Math.min(1, requested));
@@ -80,41 +83,47 @@ export function resolveCaptureSpeed(
   return DEFAULT_CAPTURE_SPEED;
 }
 
-type RawFrameData = string | Buffer;
-
 /**
- * Resamples timestamped raw frames onto a constant-frame-rate timeline using
- * bounded nearest-neighbor matching: prefers the closest frame within +/- half
- * a frame interval so slightly late frames don't trigger duplicate/skip judder,
- * without pulling future frames across larger static gaps.
+ * Drains a CDP `IO.StreamHandle` returned by `Page.stopScreenRecording` in
+ * bounded chunks directly to disk so large recordings never exceed Node's
+ * WebSocket frame size limit or buffer the full capture in memory.
  */
-export function resampleFramesToCfr<T>(
-  rawFrames: ReadonlyArray<{ t: number; frame: T }>,
-  totalOutputFrames: number,
-  fps: number
-): T[] {
-  if (rawFrames.length === 0 || totalOutputFrames <= 0) {
-    return [];
+export async function drainScreenRecordingStream(
+  send: CdpSession["send"],
+  handle: string,
+  destPath: string,
+  chunkSize = SCREEN_RECORDING_IO_CHUNK_BYTES
+): Promise<number> {
+  if (!handle) {
+    throw new Error("Page.stopScreenRecording did not return a valid stream handle.");
   }
-  const out: T[] = new Array(totalOutputFrames);
-  const halfFrame = 0.5 / fps;
-  let srcIdx = 0;
-
-  for (let k = 0; k < totalOutputFrames; k++) {
-    const targetT = k / fps;
-    const cutoff = targetT + halfFrame;
-    while (
-      srcIdx + 1 < rawFrames.length &&
-      rawFrames[srcIdx + 1].t <= cutoff &&
-      (rawFrames[srcIdx + 1].t <= targetT ||
-        Math.abs(rawFrames[srcIdx + 1].t - targetT) <=
-          Math.abs(rawFrames[srcIdx].t - targetT))
-    ) {
-      srcIdx++;
+  const safeChunkSize = Math.max(64 * 1024, Math.min(4 * 1024 * 1024, Math.round(chunkSize)));
+  const fh = await fsp.open(destPath, "w");
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const res = await send<{
+        data?: string;
+        base64Encoded?: boolean;
+        eof?: boolean;
+      }>("IO.read", { handle, size: safeChunkSize });
+      if (res.data) {
+        const chunk = Buffer.from(res.data, res.base64Encoded ? "base64" : "utf8");
+        if (chunk.byteLength > 0) {
+          await fh.write(chunk);
+          totalBytes += chunk.byteLength;
+        }
+      }
+      if (res.eof) break;
     }
-    out[k] = rawFrames[srcIdx].frame;
+  } finally {
+    await fh.close().catch(() => {});
+    await send("IO.close", { handle }).catch(() => {});
   }
-  return out;
+  if (totalBytes <= 0) {
+    throw new Error("Chrome produced an empty screen recording stream.");
+  }
+  return totalBytes;
 }
 
 interface ResolvedRect {
@@ -691,6 +700,11 @@ export async function recordJob(
     cdp = await createCdpSession(launched.pageWsUrl);
     const { send, on, once } = cdp;
 
+    const browserVersion = await send<{ product?: string }>("Browser.getVersion").catch(
+      () => ({ product: undefined })
+    );
+    assertSupportedChromeVersion(browserVersion.product);
+
     on("Page.javascriptDialogOpening", () => {
       void send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
     });
@@ -804,104 +818,42 @@ export async function recordJob(
       ).catch(() => {});
     }
 
-    progress.updatePhase("prepare", "Starting screencast...");
+    const capturePosterPng = async (): Promise<Buffer> => {
+      const shot = await send<{ data: string }>("Page.captureScreenshot", {
+        format: "png",
+      });
+      return Buffer.from(shot.data, "base64");
+    };
 
-    const screencastFormat = config.screencastFormat === "png" ? "png" : "jpeg";
-    const screencastQuality =
-      typeof config.screencastQuality === "number" && Number.isFinite(config.screencastQuality)
-        ? Math.max(50, Math.min(100, Math.round(config.screencastQuality)))
-        : DEFAULT_SCREENCAST_QUALITY;
+    const initialPosterBuf: Buffer | null = options.generatePoster
+      ? await capturePosterPng()
+      : null;
 
-    let recordingActive = false;
-    let tStartPerf = 0;
-    let tStartMeta: number | null = null;
-    const incomingState: {
-      latest: {
-        data: RawFrameData;
-        metaTs: number | null;
-        recvPerf: number;
-      } | null;
-    } = { latest: null };
-    const rawFrames: Array<{ t: number; frame: RawFrameData }> = [];
-
-    on("Page.screencastFrame", (params) => {
-      void send("Page.screencastFrameAck", {
-        sessionId: params.sessionId,
-      }).catch(() => {});
-      const recvPerf = performance.now();
-      const data = String(params.data);
-      const metadata = params.metadata as { timestamp?: number } | undefined;
-      const metaTs =
-        typeof metadata?.timestamp === "number" && Number.isFinite(metadata.timestamp)
-          ? metadata.timestamp
-          : null;
-      incomingState.latest = { data, metaTs, recvPerf };
-      if (recordingActive) {
-        const wallRealSec = Math.max(0, (recvPerf - tStartPerf) / 1000);
-        let tReal = wallRealSec;
-        if (metaTs !== null) {
-          if (tStartMeta === null) {
-            tStartMeta = metaTs - wallRealSec;
-          }
-          tReal = Math.max(0, metaTs - tStartMeta);
-        }
-        let tDemo = tReal * captureSpeed;
-        if (rawFrames.length > 0 && tDemo < rawFrames[rawFrames.length - 1].t) {
-          tDemo = rawFrames[rawFrames.length - 1].t;
-        }
-        rawFrames.push({ t: tDemo, frame: data });
-        progress.onRecordingTick(tDemo * 1000, rawFrames.length);
+    progress.updatePhase("prepare", "Starting screen recording...");
+    try {
+      await send("Page.startScreenRecording", {
+        frameRate: fps,
+        maxWidth: outputWidth,
+        maxHeight: outputHeight,
+        audio: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/wasn't found|-32601/i.test(msg)) {
+        throw new Error(
+          `Connected browser (${browserVersion.product ?? "unknown version"}) does not support CDP Page.startScreenRecording. Google Chrome ${MIN_CHROME_MAJOR_VERSION}+ is required.`
+        );
       }
-    });
-
-    await send("Page.startScreencast", {
-      format: screencastFormat,
-      ...(screencastFormat === "jpeg" ? { quality: screencastQuality } : {}),
-      maxWidth: outputWidth,
-      maxHeight: outputHeight,
-      everyNthFrame: 1,
-    });
+      throw err;
+    }
 
     await evalVal("window.__recordHelpers.nudgeRepaint()").catch(() => {});
-    for (let i = 0; i < 40 && !incomingState.latest; i++) {
-      await sleep(20);
-    }
-
-    let firstFrameData: RawFrameData | null = incomingState.latest?.data ?? null;
-    if (!firstFrameData) {
-      const shot = await send<{ data: string }>("Page.captureScreenshot", {
-        format: screencastFormat,
-        ...(screencastFormat === "jpeg" ? { quality: screencastQuality } : {}),
-      });
-      let captured: Buffer = Buffer.from(shot.data, "base64");
-      if (dpr !== 1) {
-        const meta = await sharp(captured).metadata();
-        if (meta.width !== outputWidth || meta.height !== outputHeight) {
-          const pipeline = sharp(captured).resize(outputWidth, outputHeight, {
-            kernel: sharp.kernel.lanczos3,
-          });
-          captured =
-            screencastFormat === "jpeg"
-              ? await pipeline.jpeg({ quality: screencastQuality }).toBuffer()
-              : await pipeline.png().toBuffer();
-        }
-      }
-      firstFrameData = captured;
-    }
-
-    const initialFrameData: RawFrameData = firstFrameData;
-    tStartPerf = performance.now();
-    if (incomingState.latest && incomingState.latest.metaTs !== null) {
-      tStartMeta =
-        incomingState.latest.metaTs + (tStartPerf - incomingState.latest.recvPerf) / 1000;
-    }
-    rawFrames.push({ t: 0, frame: initialFrameData });
-    recordingActive = true;
+    const tStartPerf = performance.now();
     await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
     progress.completePhase("prepare", "Page ready");
 
     const cursorMirror: InitialCursorState = { ...initialCursor };
-    let explicitPosterData: RawFrameData | null = null;
+    let explicitPosterBuf: Buffer | null = null;
 
     const syncCursorToPage = async () => {
       await evalVal(
@@ -1159,7 +1111,7 @@ export async function recordJob(
         completedEstimatedMs,
         totalEstimatedMs,
         recordingElapsedMs: Math.max(0, (performance.now() - tStartPerf) * captureSpeed),
-        rawFrames: rawFrames.length,
+        rawFrames: 0,
       };
       const stepWallStart = performance.now();
       const finishStep = () => {
@@ -1172,7 +1124,9 @@ export async function recordJob(
         const s = rawStep as { duration?: number };
         await sleepDemo(Math.max(16, Number(s.duration ?? 500)));
       } else if (action === "poster") {
-        explicitPosterData = incomingState.latest?.data || initialFrameData;
+        if (options.generatePoster) {
+          explicitPosterBuf = await capturePosterPng();
+        }
       } else if (action === "setPointer") {
         const s = rawStep as { type?: PointerType; visible?: boolean; duration?: number };
         await setPointerState(
@@ -2118,8 +2072,14 @@ export async function recordJob(
       0.5,
       ((performance.now() - tStartPerf) / 1000) * captureSpeed
     );
-    recordingActive = false;
-    await send("Page.stopScreencast").catch(() => {});
+
+    const stopResult = await send<{ stream?: string }>("Page.stopScreenRecording");
+    const rawCapturePath = path.join(tmpDir, "capture.mp4");
+    const rawCaptureBytes = await drainScreenRecordingStream(
+      send,
+      stopResult.stream ?? "",
+      rawCapturePath
+    );
 
     cdp.ws.close();
     chrome.kill("SIGTERM");
@@ -2129,51 +2089,36 @@ export async function recordJob(
     const speedTag = captureSpeed < 1 ? `, ${captureSpeed}× capture` : "";
     progress.completePhase(
       "record",
-      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${totalOutputFrames} frames, ${rawFrames.length} raw${speedTag})`
+      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${formatBytes(rawCaptureBytes)} native AV1${speedTag})`
     );
 
-    const sampledRaw = resampleFramesToCfr(rawFrames, totalOutputFrames, fps);
-    const decodeCache = new Map<RawFrameData, Buffer>();
-    const decodeFrame = (data: RawFrameData): Buffer => {
-      if (Buffer.isBuffer(data)) return data;
-      let buf = decodeCache.get(data);
-      if (!buf) {
-        buf = Buffer.from(data, "base64");
-        decodeCache.set(data, buf);
-      }
-      return buf;
-    };
-    const frameSequence: Buffer[] = sampledRaw.map(decodeFrame);
-
-    const firstOutputBuf = frameSequence[0] || decodeFrame(rawFrames[0].frame);
-    const posterSourceBuf = explicitPosterData
-      ? decodeFrame(explicitPosterData)
-      : firstOutputBuf;
+    const posterSourceBuf = explicitPosterBuf ?? initialPosterBuf;
 
     if (options.keepFrames) {
       const parsedOut = path.parse(outPaths.mp4Path);
       const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
       const relFramesDir = path.relative(process.cwd(), framesDir) || framesDir;
-      progress.startPhase("saveFrames", `Saving ${frameSequence.length} frames...`);
-      await fsp.mkdir(framesDir, { recursive: true });
-      const ext = screencastFormat === "png" ? "png" : "jpg";
-      const reportStep = Math.max(1, Math.floor(frameSequence.length / 20));
-      for (let k = 0; k < frameSequence.length; k++) {
-        await fsp.writeFile(
-          path.join(framesDir, `frame_${String(k).padStart(4, "0")}.${ext}`),
-          frameSequence[k]
-        );
-        if ((k + 1) % reportStep === 0 || k + 1 === frameSequence.length) {
+      progress.startPhase("saveFrames", `Extracting ${totalOutputFrames} frames...`);
+      const savedCount = await extractFramesFromVideo({
+        ffmpegBin: options.ffmpegBin,
+        captureMp4Path: rawCapturePath,
+        framesDir,
+        fps,
+        outputWidth,
+        outputHeight,
+        captureSpeed,
+        totalFrames: totalOutputFrames,
+        onProgress: (extracted, total) => {
           progress.updatePhase(
             "saveFrames",
-            `Saving frames (${k + 1}/${frameSequence.length})`,
-            { progress: (k + 1) / frameSequence.length }
+            `Extracting frames (${extracted}/${total})`,
+            { progress: extracted / total }
           );
-        }
-      }
+        },
+      });
       progress.completePhase(
         "saveFrames",
-        `Saved ${frameSequence.length} frames → ${relFramesDir}/`
+        `Saved ${savedCount} frames → ${relFramesDir}/`
       );
     }
 
@@ -2185,8 +2130,9 @@ export async function recordJob(
       fps,
       outputWidth,
       outputHeight,
-      screencastFormat,
-      frameSequence,
+      captureMp4Path: rawCapturePath,
+      captureSpeed,
+      totalFrames: totalOutputFrames,
       posterSourceBuf,
       tmpDir,
       mp4Path: outPaths.mp4Path,
@@ -2197,13 +2143,12 @@ export async function recordJob(
       onStageComplete: (stage, summary) => progress.completePhase(stage, summary),
     });
 
-    const rawMeta = await sharp(decodeFrame(rawFrames[0].frame)).metadata();
     const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
     const posterSummary =
       posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";
     const relOut = path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path;
     progress.onComplete(
-      `${relOut} (${outputWidth}×${outputHeight} [raw ${rawMeta.width}×${rawMeta.height}], ${durationSec}s, ${totalOutputFrames}f [${rawFrames.length} raw], H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`,
+      `${relOut} (${outputWidth}×${outputHeight}, ${durationSec}s, ${totalOutputFrames}f, H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`,
       performance.now() - jobStartMs
     );
   } catch (err) {

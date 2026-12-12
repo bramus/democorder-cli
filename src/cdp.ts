@@ -2,8 +2,35 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+export const MIN_CHROME_MAJOR_VERSION = 153;
+
 export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Extracts the major version number from a CDP `Browser.getVersion` product
+ * string (e.g. `"Chrome/161.0.8216.0"` or `"HeadlessChrome/153.0.7103.0"`).
+ */
+export function parseChromeMajorVersion(product: unknown): number | null {
+  if (typeof product !== "string") return null;
+  const match = product.match(/\/(\d+)\./);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isInteger(major) && major > 0 ? major : null;
+}
+
+/**
+ * Verifies the connected Chrome/Chromium binary meets the Chrome 153+ minimum
+ * required for native CDP `Page.startScreenRecording`.
+ */
+export function assertSupportedChromeVersion(product: unknown): void {
+  const major = parseChromeMajorVersion(product);
+  if (major !== null && major < MIN_CHROME_MAJOR_VERSION) {
+    throw new Error(
+      `Google Chrome ${MIN_CHROME_MAJOR_VERSION}+ is required for native screen recording (detected ${String(product)}). Upgrade Chrome or pass --chrome <path>.`
+    );
+  }
+}
 
 export interface CdpSession {
   ws: WebSocket;
@@ -51,7 +78,7 @@ export function findChrome(explicitPath?: string | null): string {
   }
 
   throw new Error(
-    "Could not find Google Chrome (Canary/Dev/Beta/Stable). Set CHROME_BIN or pass --chrome <path>."
+    `Could not find Google Chrome ${MIN_CHROME_MAJOR_VERSION}+ (Canary/Dev/Beta/Stable). Set CHROME_BIN or pass --chrome <path>.`
   );
 }
 
@@ -226,6 +253,8 @@ export async function launchChrome(
     "--headless=new",
     "--no-first-run",
     "--no-default-browser-check",
+    "--password-store=basic",
+    "--use-mock-keychain",
     "--hide-scrollbars",
     "--mute-audio",
     "--autoplay-policy=no-user-gesture-required",

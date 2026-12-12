@@ -8,13 +8,18 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
+  assertSupportedChromeVersion,
+  MIN_CHROME_MAJOR_VERSION,
+  parseChromeMajorVersion,
+} from "../dist/cli/cdp.js";
+import {
   buildPathsInDir,
   buildRemoteFetchUrl,
-  DEFAULT_SCREENCAST_QUALITY,
+  drainScreenRecordingStream,
   loadRecordingJsonFile,
-  resampleFramesToCfr,
   resolveCaptureSpeed,
   resolveJobOutputPaths,
+  SCREEN_RECORDING_IO_CHUNK_BYTES,
 } from "../dist/cli/recorder.js";
 
 const execFileAsync = promisify(execFile);
@@ -222,6 +227,8 @@ describe("democorder remote URL support", () => {
 
     const help = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
     assert.equal(help.stdout.startsWith(expectedPrefix), true);
+    assert.match(help.stdout, /Chrome 153\+/);
+    assert.match(help.stdout, /Page\.startScreenRecording/);
     assert.match(help.stdout, /--verbose/);
     assert.match(help.stdout, /-q, --quiet/);
     assert.match(help.stdout, /--capture-speed/);
@@ -241,13 +248,14 @@ describe("democorder remote URL support", () => {
     assert.equal(quiet.stdout.startsWith(expectedPrefix), false);
   });
 
-  it("resolves auto capture speed by fps and validates --capture-speed bounds in CLI", async () => {
+  it("resolves capture speed to 1x by default and validates --capture-speed bounds in CLI", async () => {
     assert.equal(resolveCaptureSpeed(undefined, 30), 1);
     assert.equal(resolveCaptureSpeed("auto", 30), 1);
     assert.equal(resolveCaptureSpeed("auto", 24), 1);
-    assert.equal(resolveCaptureSpeed(undefined, 60), 0.5);
-    assert.equal(resolveCaptureSpeed("auto", 60), 0.5);
+    assert.equal(resolveCaptureSpeed(undefined, 60), 1);
+    assert.equal(resolveCaptureSpeed("auto", 60), 1);
     assert.equal(resolveCaptureSpeed(1, 60), 1);
+    assert.equal(resolveCaptureSpeed(0.5, 60), 0.5);
     assert.equal(resolveCaptureSpeed(0.25, 30), 0.25);
 
     const localJson = path.join(tmpDir, "speed-demo.recording.json");
@@ -294,47 +302,84 @@ describe("democorder remote URL support", () => {
     );
   });
 
-  it("resamples raw frames onto CFR timeline using bounded nearest-neighbor without premature jumps", () => {
-    assert.equal(DEFAULT_SCREENCAST_QUALITY, 88);
+  it("enforces Chrome 153+ major version requirement", () => {
+    assert.equal(MIN_CHROME_MAJOR_VERSION, 153);
+    assert.equal(parseChromeMajorVersion("Chrome/161.0.8216.0"), 161);
+    assert.equal(parseChromeMajorVersion("HeadlessChrome/153.0.7103.0"), 153);
+    assert.equal(parseChromeMajorVersion("Chromium/152.0.7000.0"), 152);
+    assert.equal(parseChromeMajorVersion("unknown"), null);
 
-    // Slightly late 60fps frames (+0.4ms past each slot) should still map 1:1
-    const slightlyLate = [
-      { t: 0.0, frame: "f0" },
-      { t: 0.0171, frame: "f1" },
-      { t: 0.0338, frame: "f2" },
-      { t: 0.0504, frame: "f3" },
-    ];
-    assert.deepEqual(resampleFramesToCfr(slightlyLate, 4, 60), [
-      "f0",
-      "f1",
-      "f2",
-      "f3",
-    ]);
+    assert.doesNotThrow(() => assertSupportedChromeVersion("Chrome/153.0.0.0"));
+    assert.doesNotThrow(() => assertSupportedChromeVersion("HeadlessChrome/161.0.8216.0"));
+    assert.doesNotThrow(() => assertSupportedChromeVersion(undefined));
+    assert.throws(
+      () => assertSupportedChromeVersion("Chrome/152.0.7000.0"),
+      /Google Chrome 153\+ is required/
+    );
+    assert.throws(
+      () => assertSupportedChromeVersion("HeadlessChrome/145.0.0.0"),
+      /Google Chrome 153\+ is required/
+    );
+  });
 
-    // Oversampled frames (e.g. from 0.5x capture) pick the closest frame to each 60fps slot
-    const oversampled = [
-      { t: 0.0, frame: "a" },
-      { t: 0.008, frame: "b" },
-      { t: 0.0165, frame: "c" },
-      { t: 0.025, frame: "d" },
-      { t: 0.033, frame: "e" },
-    ];
-    assert.deepEqual(resampleFramesToCfr(oversampled, 3, 60), ["a", "c", "e"]);
+  it("drains Page.stopScreenRecording IO stream in bounded chunks and always closes the handle", async () => {
+    assert.equal(SCREEN_RECORDING_IO_CHUNK_BYTES, 1024 * 1024);
 
-    // Large static gap: future frame should NOT jump ahead more than half a frame early
-    const withGap = [
-      { t: 0.0, frame: "before" },
-      { t: 0.1, frame: "after" },
+    const payloadA = Buffer.from("ftypisom-chunk-1-");
+    const payloadB = Buffer.from("moof-chunk-2");
+    const calls = [];
+    const responses = [
+      { data: payloadA.toString("base64"), base64Encoded: true, eof: false },
+      { data: payloadB.toString("base64"), base64Encoded: true, eof: true },
     ];
-    // At 60fps: k=0..5 -> 0.000, 0.0167, 0.0333, 0.0500, 0.0667, 0.0833, 0.1000
-    assert.deepEqual(resampleFramesToCfr(withGap, 7, 60), [
-      "before",
-      "before",
-      "before",
-      "before",
-      "before",
-      "before",
-      "after",
-    ]);
+    let readIdx = 0;
+
+    const mockSend = async (method, params) => {
+      calls.push({ method, params });
+      if (method === "IO.read") return responses[readIdx++];
+      if (method === "IO.close") return {};
+      throw new Error(`Unexpected method: ${method}`);
+    };
+
+    const destPath = path.join(tmpDir, "streamed-capture.mp4");
+    const written = await drainScreenRecordingStream(mockSend, "stream-42", destPath);
+    assert.equal(written, payloadA.byteLength + payloadB.byteLength);
+    assert.deepEqual(await fsp.readFile(destPath), Buffer.concat([payloadA, payloadB]));
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["IO.read", "IO.read", "IO.close"]
+    );
+    assert.equal(calls[0].params.size, SCREEN_RECORDING_IO_CHUNK_BYTES);
+    assert.equal(calls[2].params.handle, "stream-42");
+
+    // Ensures IO.close runs even when IO.read throws and rejects empty streams
+    let closedOnErr = false;
+    await assert.rejects(
+      () =>
+        drainScreenRecordingStream(
+          async (method) => {
+            if (method === "IO.read") throw new Error("read failure");
+            if (method === "IO.close") {
+              closedOnErr = true;
+              return {};
+            }
+            return {};
+          },
+          "stream-err",
+          path.join(tmpDir, "err.mp4")
+        ),
+      /read failure/
+    );
+    assert.equal(closedOnErr, true);
+
+    await assert.rejects(
+      () =>
+        drainScreenRecordingStream(
+          async (method) => (method === "IO.read" ? { data: "", eof: true } : {}),
+          "stream-empty",
+          path.join(tmpDir, "empty.mp4")
+        ),
+      /empty screen recording stream/
+    );
   });
 });
