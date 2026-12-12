@@ -21,6 +21,7 @@ import {
   isStepEnabled,
   MAX_IMPORT_BYTES,
   normalizePointerType,
+  normalizeScrollbarOption,
   parseCoordinate,
   parseKeySpec,
   parseModifiers,
@@ -741,10 +742,7 @@ export async function recordJob(
       mobile: false,
     });
 
-    const scrollbarTarget =
-      typeof config.scrollbar === "string" && config.scrollbar.trim()
-        ? config.scrollbar.trim()
-        : Boolean(config.scrollbar);
+    const showScrollbars = normalizeScrollbarOption(config.scrollbar) === true;
 
     const baseSelectCss = buildBaseSelectEnforcementCss(config.steps);
 
@@ -755,7 +753,7 @@ export async function recordJob(
       baseSelectCss,
       interceptAlert: Boolean(config.interceptAlert),
       alertOrigin: config.alertOrigin || new URL(resolvedUrl).hostname || "demo",
-      scrollbarTarget,
+      showScrollbars,
       captureSpeed,
     });
 
@@ -815,6 +813,9 @@ export async function recordJob(
       await evalVal(
         "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
         true
+      ).catch(() => {});
+      await evalVal(
+        "window.__democorderOverlayScrollbars && window.__democorderOverlayScrollbars.clear()"
       ).catch(() => {});
     }
 

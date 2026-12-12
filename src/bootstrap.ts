@@ -1,4 +1,8 @@
-import { CURSOR_SHAPES, type PointerType } from "democorder-lib";
+import {
+  buildOverlayScrollbarControllerSource,
+  CURSOR_SHAPES,
+  type PointerType,
+} from "democorder-lib";
 
 export interface InitialCursorState {
   x: number;
@@ -15,7 +19,7 @@ export interface BootstrapOptions {
   baseSelectCss?: string;
   interceptAlert: boolean;
   alertOrigin: string;
-  scrollbarTarget: boolean | string;
+  showScrollbars: boolean;
   captureSpeed?: number;
 }
 
@@ -33,9 +37,34 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     opts.hideSelectors.length > 0
       ? `${opts.hideSelectors.join(", ")} { display: none !important; }`
       : "";
+  const showScrollbars = Boolean(opts.showScrollbars);
+  const captureSpeedVal =
+    typeof opts.captureSpeed === "number" &&
+    Number.isFinite(opts.captureSpeed) &&
+    opts.captureSpeed > 0
+      ? Math.min(1, opts.captureSpeed)
+      : 1;
+  const scrollbarControllerSource = showScrollbars
+    ? buildOverlayScrollbarControllerSource()
+    : "";
 
   return `(() => {
-    if (window !== window.top) return;
+    const SHOW_SCROLLBAR = ${JSON.stringify(showScrollbars)};
+    const CAPTURE_SPEED = ${JSON.stringify(captureSpeedVal)};
+    ${scrollbarControllerSource}
+
+    if (window !== window.top) {
+      if (SHOW_SCROLLBAR && !window.__democorderOverlayScrollbars) {
+        window.__democorderOverlayScrollbars = createOverlayScrollbarController({
+          doc: document,
+          win: window,
+          enabled: true,
+          forceHideNative: false,
+          captureSpeed: CAPTURE_SPEED,
+        });
+      }
+      return;
+    }
     if (window.__recordHelpers) return;
 
     const CURSOR_ENABLED = ${JSON.stringify(opts.cursorEnabled)};
@@ -44,13 +73,6 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     const BASE_SELECT_CSS = ${JSON.stringify(opts.baseSelectCss || "")};
     const INTERCEPT_ALERT = ${JSON.stringify(Boolean(opts.interceptAlert))};
     const ALERT_ORIGIN = ${JSON.stringify(opts.alertOrigin || "chrome.dev")};
-    const SCROLLBAR_TARGET = ${JSON.stringify(opts.scrollbarTarget ?? false)};
-    const SHOW_SCROLLBAR = Boolean(SCROLLBAR_TARGET);
-    const CAPTURE_SPEED = ${JSON.stringify(
-      typeof opts.captureSpeed === "number" && Number.isFinite(opts.captureSpeed) && opts.captureSpeed > 0
-        ? Math.min(1, opts.captureSpeed)
-        : 1
-    )};
     const SVG_NS = "http://www.w3.org/2000/svg";
     const CURSOR_SHAPES = ${JSON.stringify(CURSOR_SHAPES)};
     const EASINGS = {
@@ -103,15 +125,10 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     let cursorSvgWrap = null;
     let ringEl = null;
     let keyHudEl = null;
-    let scrollbarEl = null;
-    let scrollbarThumbEl = null;
-    let scrollbarIdleTimer = 0;
-    let lastObservedScrollY = -1;
-    let lastScrollbarKey = "";
     let heartbeatEl = null;
-    let heartbeatRafId = 0;
     let heartbeatTick = false;
     let promoting = false;
+    let overlayScrollbars = null;
 
     const nativeShowModal = HTMLDialogElement.prototype.showModal;
     const nativeShowPopover = HTMLElement.prototype.showPopover;
@@ -353,21 +370,6 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
           "  position: fixed; left: 0; top: 0; width: 1px; height: 1px;",
           "  background: #000000; opacity: 0.002; pointer-events: none; will-change: opacity;",
           "}",
-          "#__record_scrollbar {",
-          "  position: fixed; top: 0; left: 0; width: 14px; height: 100vh;",
-          "  background: light-dark(rgb(248 249 250 / 0.92), rgb(28 31 35 / 0.92));",
-          "  border-left: 1px solid light-dark(rgb(0 0 0 / 0.12), rgb(255 255 255 / 0.12));",
-          "  pointer-events: none; overflow: hidden; z-index: 2147483645; display: none;",
-          "}",
-          '#__record_scrollbar[data-visible="true"] { display: block; }',
-          "#__record_scrollbar_thumb {",
-          "  position: absolute; left: 3px; right: 3px; top: 0; height: 40px; border-radius: 999px;",
-          "  background: light-dark(rgb(0 0 0 / 0.38), rgb(255 255 255 / 0.38));",
-          "  will-change: transform, height; transition: background-color 0.12s ease;",
-          "}",
-          '#__record_scrollbar[data-scrolling="true"] #__record_scrollbar_thumb {',
-          "  background: light-dark(rgb(0 0 0 / 0.56), rgb(255 255 255 / 0.58));",
-          "}",
         ].join("\\n");
         document.head.appendChild(styleEl);
       }
@@ -412,18 +414,37 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         overlayEl.appendChild(heartbeatEl);
       }
 
-      if (SHOW_SCROLLBAR && (!scrollbarEl || !scrollbarEl.isConnected)) {
-        scrollbarEl = document.createElement("div");
-        scrollbarEl.id = "__record_scrollbar";
-        scrollbarEl.setAttribute("aria-hidden", "true");
-        scrollbarThumbEl = document.createElement("div");
-        scrollbarThumbEl.id = "__record_scrollbar_thumb";
-        scrollbarEl.appendChild(scrollbarThumbEl);
-        overlayEl.appendChild(scrollbarEl);
-        updateDocumentScrollbar();
-      }
-
       return true;
+    }
+
+    if (SHOW_SCROLLBAR) {
+      overlayScrollbars = createOverlayScrollbarController({
+        doc: document,
+        win: window,
+        enabled: true,
+        forceHideNative: false,
+        getOverlayHost: () => {
+          ensureOverlayDom();
+          return overlayEl;
+        },
+        onEnsureOverlay: () => {
+          ensureOverlayDom();
+          promoteOverlayToTopLayer();
+        },
+        captureSpeed: CAPTURE_SPEED,
+      });
+      window.__democorderOverlayScrollbars = overlayScrollbars;
+    }
+
+    function notifyScrolledElement(el, win) {
+      if (!SHOW_SCROLLBAR || !el) return;
+      try {
+        const ctrl =
+          win && win !== window ? win.__democorderOverlayScrollbars : overlayScrollbars;
+        if (ctrl && typeof ctrl.notifyScrolled === "function") {
+          ctrl.notifyScrolled(el);
+        }
+      } catch {}
     }
 
     function isRootScrollerSelector(sel) {
@@ -436,159 +457,6 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         key === "document" ||
         key === "window"
       );
-    }
-
-    function resolveScrollbarTarget() {
-      const TRACK_W = 14;
-      if (SCROLLBAR_TARGET === true || isRootScrollerSelector(SCROLLBAR_TARGET)) {
-        const docEl = document.scrollingElement || document.documentElement;
-        if (!docEl) return null;
-        return {
-          trackLeft: window.innerWidth - TRACK_W,
-          trackTop: 0,
-          trackHeight: window.innerHeight,
-          scrollTop: window.scrollY,
-          clientH: window.innerHeight,
-          scrollH: docEl.scrollHeight,
-          radiusTR: 0,
-          radiusBR: 0,
-        };
-      }
-
-      if (typeof SCROLLBAR_TARGET === "string") {
-        const found = queryDeep(SCROLLBAR_TARGET, null);
-        if (!found || !found.el) return null;
-        const hostEl = found.el;
-        const cs = found.win.getComputedStyle(hostEl);
-        const r = hostEl.getBoundingClientRect();
-        const bTop = Number.parseFloat(cs.borderTopWidth) || 0;
-        const bRight = Number.parseFloat(cs.borderRightWidth) || 0;
-        const bBottom = Number.parseFloat(cs.borderBottomWidth) || 0;
-
-        const trackTop = r.top + found.offsetY + bTop;
-        const trackRight = r.right + found.offsetX - bRight;
-        const trackHeight = Math.max(0, r.height - bTop - bBottom);
-        const trackLeft = trackRight - TRACK_W;
-
-        let radiusTR = Math.max(0, (Number.parseFloat(cs.borderTopRightRadius) || 0) - bRight);
-        let radiusBR = Math.max(0, (Number.parseFloat(cs.borderBottomRightRadius) || 0) - bRight);
-
-        const parent = hostEl.parentElement;
-        if (parent) {
-          const pcs = found.win.getComputedStyle(parent);
-          const clips =
-            pcs.overflow === "hidden" ||
-            pcs.overflow === "clip" ||
-            pcs.overflowX === "hidden" ||
-            pcs.overflowX === "clip";
-          if (clips) {
-            const pr = parent.getBoundingClientRect();
-            const pbTop = Number.parseFloat(pcs.borderTopWidth) || 0;
-            const pbRight = Number.parseFloat(pcs.borderRightWidth) || 0;
-            const pbBottom = Number.parseFloat(pcs.borderBottomWidth) || 0;
-            if (Math.abs(trackRight - (pr.right + found.offsetX - pbRight)) <= 2.5) {
-              if (Math.abs(trackTop - (pr.top + found.offsetY + pbTop)) <= 2.5) {
-                radiusTR = Math.max(
-                  radiusTR,
-                  Math.max(0, (Number.parseFloat(pcs.borderTopRightRadius) || 0) - pbRight)
-                );
-              }
-              if (
-                Math.abs(trackTop + trackHeight - (pr.bottom + found.offsetY - pbBottom)) <= 2.5
-              ) {
-                radiusBR = Math.max(
-                  radiusBR,
-                  Math.max(0, (Number.parseFloat(pcs.borderBottomRightRadius) || 0) - pbRight)
-                );
-              }
-            }
-          }
-        }
-
-        let scrollTop = 0;
-        let clientH = 0;
-        let scrollH = 0;
-        if (hostEl.tagName === "IFRAME" && hostEl.contentDocument) {
-          const docEl =
-            hostEl.contentDocument.scrollingElement || hostEl.contentDocument.documentElement;
-          if (!docEl) return null;
-          scrollTop = hostEl.contentWindow ? hostEl.contentWindow.scrollY : docEl.scrollTop;
-          clientH = docEl.clientHeight;
-          scrollH = docEl.scrollHeight;
-        } else {
-          scrollTop = hostEl.scrollTop;
-          clientH = hostEl.clientHeight;
-          scrollH = hostEl.scrollHeight;
-        }
-
-        return { trackLeft, trackTop, trackHeight, scrollTop, clientH, scrollH, radiusTR, radiusBR };
-      }
-
-      return null;
-    }
-
-    function updateDocumentScrollbar() {
-      if (!SHOW_SCROLLBAR || !scrollbarEl || !scrollbarThumbEl || !scrollbarEl.isConnected) return;
-      const info = resolveScrollbarTarget();
-      if (!info || info.trackHeight < 20) {
-        if (lastScrollbarKey !== "hidden") {
-          scrollbarEl.dataset.visible = "false";
-          lastScrollbarKey = "hidden";
-        }
-        return;
-      }
-      const maxScroll = info.scrollH - info.clientH;
-      if (maxScroll <= 1) {
-        if (lastScrollbarKey !== "hidden") {
-          scrollbarEl.dataset.visible = "false";
-          lastScrollbarKey = "hidden";
-        }
-        return;
-      }
-
-      const pad = 3;
-      const trackH = Math.max(1, info.trackHeight - pad * 2);
-      const thumbH = Math.max(
-        32,
-        Math.min(trackH, Math.round((info.clientH / info.scrollH) * trackH))
-      );
-      const y = info.scrollTop;
-      const progress = Math.max(0, Math.min(1, y / maxScroll));
-      const thumbY = pad + progress * (trackH - thumbH);
-
-      const leftStr = info.trackLeft.toFixed(2);
-      const topStr = info.trackTop.toFixed(2);
-      const heightStr = info.trackHeight.toFixed(2);
-      const trStr = info.radiusTR.toFixed(1);
-      const brStr = info.radiusBR.toFixed(1);
-      const thumbYStr = thumbY.toFixed(2);
-      const nextKey =
-        leftStr + "|" + topStr + "|" + heightStr + "|" + trStr + "|" + brStr + "|" + thumbH + "|" + thumbYStr;
-
-      if (nextKey !== lastScrollbarKey) {
-        lastScrollbarKey = nextKey;
-        scrollbarEl.dataset.visible = "true";
-        scrollbarEl.style.left = leftStr + "px";
-        scrollbarEl.style.top = topStr + "px";
-        scrollbarEl.style.height = heightStr + "px";
-        scrollbarEl.style.borderTopRightRadius = trStr + "px";
-        scrollbarEl.style.borderBottomRightRadius = brStr + "px";
-        scrollbarThumbEl.style.height = thumbH + "px";
-        scrollbarThumbEl.style.transform = "translate3d(0, " + thumbYStr + "px, 0)";
-      }
-      if (lastObservedScrollY >= 0 && Math.abs(y - lastObservedScrollY) > 0.5) {
-        scrollbarEl.dataset.scrolling = "true";
-        clearTimeout(scrollbarIdleTimer);
-        scrollbarIdleTimer = setTimeout(() => {
-          if (scrollbarEl) scrollbarEl.dataset.scrolling = "false";
-        }, Math.round(180 / CAPTURE_SPEED));
-      }
-      lastObservedScrollY = y;
-    }
-
-    if (SHOW_SCROLLBAR) {
-      window.addEventListener("scroll", updateDocumentScrollbar, { passive: true });
-      window.addEventListener("resize", updateDocumentScrollbar, { passive: true });
     }
 
     let renderedCursorType = null;
@@ -1447,7 +1315,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
           if (m.isRoot) m.win.scrollTo({ top: clamped, behavior: "instant" });
           else m.el.scrollTo({ top: clamped, behavior: "instant" });
         }
-        updateDocumentScrollbar();
+        notifyScrolledElement(m.el, m.win);
         return true;
       },
       setScrollOffsets(targetSelector, frameSelector, leftPx, topPx, elementSelector) {
@@ -1467,7 +1335,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
           el.scrollLeft = left;
           el.scrollTop = top;
         }
-        updateDocumentScrollbar();
+        notifyScrolledElement(el, win);
         return true;
       },
       hasIframes() {
@@ -1520,7 +1388,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
             if (isRoot) win.scrollTo({ top: clamped, behavior: "instant" });
             else el.scrollTo({ top: clamped, behavior: "instant" });
           }
-          updateDocumentScrollbar();
+          notifyScrolledElement(el, win);
         }).then(() => true);
       },
       animateScrollOffsets(targetSelector, frameSelector, elementSelector, startX, startY, endX, endY, durationMs, easingName) {
@@ -1541,7 +1409,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
             el.scrollLeft = left;
             el.scrollTop = top;
           }
-          updateDocumentScrollbar();
+          notifyScrolledElement(el, win);
         }).then(() => true);
       },
       animateRangeInput(
@@ -1643,19 +1511,8 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       },
       startHeartbeat() {
         ensureOverlayDom();
-        if (!SHOW_SCROLLBAR || heartbeatRafId) return;
-        const tick = () => {
-          heartbeatRafId = requestAnimationFrame(tick);
-          updateDocumentScrollbar();
-        };
-        heartbeatRafId = requestAnimationFrame(tick);
       },
-      stopHeartbeat() {
-        if (heartbeatRafId) {
-          cancelAnimationFrame(heartbeatRafId);
-          heartbeatRafId = 0;
-        }
-      },
+      stopHeartbeat() {},
       async waitReady(customWaitFor) {
         if (document.fonts && document.fonts.ready) {
           await document.fonts.ready.catch(() => {});

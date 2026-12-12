@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { buildPageBootstrapScript } from "../dist/cli/bootstrap.js";
 import {
   assertSupportedChromeVersion,
   MIN_CHROME_MAJOR_VERSION,
@@ -381,5 +382,29 @@ describe("democorder remote URL support", () => {
         ),
       /empty screen recording stream/
     );
+  });
+
+  it("generates valid bootstrap scripts with scroll-triggered overlay scrollbars when enabled and omits them when disabled", () => {
+    const baseOpts = {
+      cursorEnabled: true,
+      initialCursor: { x: 100, y: 100, visible: false, type: "default", pressed: false },
+      hideSelectors: [],
+      interceptAlert: false,
+      alertOrigin: "example.com",
+      captureSpeed: 1,
+    };
+
+    const offScript = buildPageBootstrapScript({ ...baseOpts, showScrollbars: false });
+    assert.doesNotThrow(() => new Function(offScript));
+    assert.equal(offScript.includes("const SHOW_SCROLLBAR = false;"), true);
+    assert.equal(offScript.includes("function createOverlayScrollbarController("), false);
+    assert.equal(offScript.includes("#__record_scrollbar"), false);
+
+    const onScript = buildPageBootstrapScript({ ...baseOpts, showScrollbars: true });
+    assert.doesNotThrow(() => new Function(onScript));
+    assert.equal(onScript.includes("const SHOW_SCROLLBAR = true;"), true);
+    assert.equal(onScript.includes("function createOverlayScrollbarController("), true);
+    assert.equal(onScript.includes("forceHideNative: false"), true);
+    assert.equal(onScript.includes("#__record_scrollbar"), false);
   });
 });
