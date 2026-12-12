@@ -842,6 +842,29 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       "submit",
     ]);
 
+    const TEXT_TYPEABLE_INPUT_TYPES = new Set([
+      "text",
+      "number",
+      "search",
+      "url",
+      "tel",
+      "email",
+      "password",
+    ]);
+
+    function isTextTypeableElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.tagName === "TEXTAREA") {
+        return !el.disabled && !el.readOnly;
+      }
+      if (el.tagName === "INPUT") {
+        if (el.disabled || el.readOnly) return false;
+        const type = String(el.type || "text").toLowerCase();
+        return TEXT_TYPEABLE_INPUT_TYPES.has(type);
+      }
+      return Boolean(el.isContentEditable);
+    }
+
     function getDeepActiveElement(doc = document) {
       let active = doc ? doc.activeElement : null;
       while (active) {
@@ -1048,15 +1071,18 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         const found = queryDeep(selector, frameSelector);
         if (!found) return null;
         const { el } = found;
+        const active = getDeepActiveElement(document);
         return {
           tagName: el.tagName,
           type: el.type || null,
-          value: "value" in el ? el.value : null,
+          value: "value" in el ? el.value : el.isContentEditable ? el.textContent || "" : null,
           checked: "checked" in el ? Boolean(el.checked) : null,
           min: el.min !== undefined && el.min !== "" ? Number(el.min) : null,
           max: el.max !== undefined && el.max !== "" ? Number(el.max) : null,
           step: el.step !== undefined && el.step !== "" ? Number(el.step) : null,
           isContentEditable: Boolean(el.isContentEditable),
+          isTextTypeable: isTextTypeableElement(el),
+          isFocused: active === el,
           width: el.getBoundingClientRect().width,
           height: el.getBoundingClientRect().height,
         };
@@ -1075,6 +1101,48 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
             el.setSelectionRange(el.value.length, el.value.length);
           } catch {}
         }
+        return true;
+      },
+      selectAllInput(selector, frameSelector) {
+        const found = queryDeep(selector, frameSelector);
+        if (!found) return false;
+        const { el, win } = found;
+        el.focus();
+        if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+          const val = typeof el.value === "string" ? el.value : "";
+          try {
+            if (typeof el.select === "function") el.select();
+          } catch {}
+          if (typeof el.setSelectionRange === "function") {
+            try {
+              el.setSelectionRange(0, val.length);
+            } catch {}
+          }
+          return val.length > 0;
+        }
+        if (el.isContentEditable) {
+          const text = el.textContent || "";
+          try {
+            const ownerDoc = el.ownerDocument || document;
+            const sel = (win && typeof win.getSelection === "function" ? win.getSelection() : null) ||
+              (typeof ownerDoc.getSelection === "function" ? ownerDoc.getSelection() : null);
+            if (sel) {
+              const range = ownerDoc.createRange();
+              range.selectNodeContents(el);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch {}
+          return text.length > 0;
+        }
+        return false;
+      },
+      dispatchChangeEvent(selector, frameSelector) {
+        const found = queryDeep(selector, frameSelector);
+        if (!found) return false;
+        const { el, win } = found;
+        const EventCtor = (win && win.Event) || Event;
+        el.dispatchEvent(new EventCtor("change", { bubbles: true, composed: true }));
         return true;
       },
       blurActive() {

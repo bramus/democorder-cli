@@ -1086,6 +1086,50 @@ export async function recordJob(
       });
     };
 
+    const typeCharacters = async (text: string, charDelayMs: number) => {
+      for (const ch of text) {
+        if (ch === "\n") {
+          const enterSpec = parseKeySpec("Enter");
+          await dispatchKeyPress(enterSpec, false);
+        } else if (
+          ch.length === 1 &&
+          ch.charCodeAt(0) >= 32 &&
+          ch.charCodeAt(0) <= 126
+        ) {
+          const isLetter = /^[a-zA-Z]$/.test(ch);
+          const isDigit = /^[0-9]$/.test(ch);
+          const upper = ch.toUpperCase();
+          const code = isLetter
+            ? `Key${upper}`
+            : isDigit
+              ? `Digit${ch}`
+              : ch === " "
+                ? "Space"
+                : undefined;
+          const keyCode = ch === " " ? 32 : upper.charCodeAt(0);
+          await send("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: ch,
+            code,
+            windowsVirtualKeyCode: keyCode,
+            nativeVirtualKeyCode: keyCode,
+            text: ch,
+            unmodifiedText: ch,
+          });
+          await send("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: ch,
+            code,
+            windowsVirtualKeyCode: keyCode,
+            nativeVirtualKeyCode: keyCode,
+          });
+        } else {
+          await send("Input.insertText", { text: ch });
+        }
+        await sleepDemo(charDelayMs);
+      }
+    };
+
     const defaultScroller = config.scroller ?? null;
     const defaultAxis = config.axis ?? "auto";
     const stepWord = enabledSteps.length === 1 ? "step" : "steps";
@@ -1569,47 +1613,7 @@ export async function recordJob(
             ? s.charDelay
             : 65;
 
-        for (const ch of s.text) {
-          if (ch === "\n") {
-            const enterSpec = parseKeySpec("Enter");
-            await dispatchKeyPress(enterSpec, false);
-          } else if (
-            ch.length === 1 &&
-            ch.charCodeAt(0) >= 32 &&
-            ch.charCodeAt(0) <= 126
-          ) {
-            const isLetter = /^[a-zA-Z]$/.test(ch);
-            const isDigit = /^[0-9]$/.test(ch);
-            const upper = ch.toUpperCase();
-            const code = isLetter
-              ? `Key${upper}`
-              : isDigit
-                ? `Digit${ch}`
-                : ch === " "
-                  ? "Space"
-                  : undefined;
-            const keyCode = ch === " " ? 32 : upper.charCodeAt(0);
-            await send("Input.dispatchKeyEvent", {
-              type: "keyDown",
-              key: ch,
-              code,
-              windowsVirtualKeyCode: keyCode,
-              nativeVirtualKeyCode: keyCode,
-              text: ch,
-              unmodifiedText: ch,
-            });
-            await send("Input.dispatchKeyEvent", {
-              type: "keyUp",
-              key: ch,
-              code,
-              windowsVirtualKeyCode: keyCode,
-              nativeVirtualKeyCode: keyCode,
-            });
-          } else {
-            await send("Input.insertText", { text: ch });
-          }
-          await sleepDemo(charDelay);
-        }
+        await typeCharacters(s.text, charDelay);
 
         if (changedPointer && cursorEnabled && s.restorePointer !== false) {
           await setPointerState(prevPointer);
@@ -1631,6 +1635,9 @@ export async function recordJob(
           min: number | null;
           max: number | null;
           step: number | null;
+          isContentEditable?: boolean;
+          isTextTypeable?: boolean;
+          isFocused?: boolean;
         } | null>(
           `window.__recordHelpers.getElementInfo(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
         );
@@ -1684,20 +1691,181 @@ export async function recordJob(
           }
           await setPointerState(s.endPointer ?? prevPointer);
           await sleepDemo(120);
+        } else if (info.isTextTypeable) {
+          const targetText = String(s.value ?? "");
+          const existingText = String(info.value ?? "");
+          const alreadyFocused = Boolean(info.isFocused);
+          const shouldMoveAndClick = !alreadyFocused && s.moveTo !== false;
+          const prevPointer = cursorMirror.type;
+          let changedPointer = false;
+
+          if (shouldMoveAndClick) {
+            if (cursorEnabled) {
+              await setPointerState(s.hoverPointer ?? "text", true);
+              changedPointer = true;
+              await moveCursorTo(
+                pt.x,
+                pt.y,
+                s.moveDuration ?? 260,
+                s.easing ?? "easeInOutCubic"
+              );
+            }
+            cursorMirror.pressed = true;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(true)");
+            }
+            await send("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: pt.x,
+              y: pt.y,
+              button: "left",
+              buttons: 1,
+              clickCount: 1,
+            });
+            await sleepDemo(60);
+            await send("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: pt.x,
+              y: pt.y,
+              button: "left",
+              buttons: 0,
+              clickCount: 1,
+            });
+            cursorMirror.pressed = false;
+            if (cursorEnabled) {
+              await evalVal("window.__recordHelpers.setCursorPressed(false)");
+            }
+            if (existingText.length > 0) {
+              await evalVal(
+                `window.__recordHelpers.selectAllInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+            } else {
+              await evalVal(
+                `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+            }
+            await playClickRing(pt.x, pt.y, 200, clickEffectDefault);
+          } else if (!alreadyFocused) {
+            if (existingText.length > 0) {
+              await evalVal(
+                `window.__recordHelpers.selectAllInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+              await sleepDemo(180);
+            } else {
+              await evalVal(
+                `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+              await sleepDemo(60);
+            }
+          } else if (existingText.length > 0) {
+            await evalVal(
+              `window.__recordHelpers.selectAllInput(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+            );
+            await sleepDemo(180);
+          }
+
+          const charDelay =
+            typeof s.charDelay === "number" && Number.isFinite(s.charDelay)
+              ? Math.max(0, s.charDelay)
+              : 65;
+
+          if (s.animate === false) {
+            const ok = await evalVal<boolean>(
+              `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(targetText)}, true)`
+            );
+            if (!ok) throw new Error(`Could not set value on "${s.selector}".`);
+          } else if (targetText.length === 0) {
+            if (existingText.length > 0) {
+              await send("Input.dispatchKeyEvent", {
+                type: "rawKeyDown",
+                key: "Backspace",
+                code: "Backspace",
+                windowsVirtualKeyCode: 8,
+                nativeVirtualKeyCode: 8,
+              });
+              await send("Input.dispatchKeyEvent", {
+                type: "keyUp",
+                key: "Backspace",
+                code: "Backspace",
+                windowsVirtualKeyCode: 8,
+                nativeVirtualKeyCode: 8,
+              });
+              const afterClear = await evalVal<string | null>(
+                `window.__recordHelpers.getElementInfo(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})?.value ?? null`
+              );
+              if (afterClear && afterClear.length > 0) {
+                await evalVal(
+                  `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, "", true)`
+                );
+              } else {
+                await evalVal(
+                  `window.__recordHelpers.dispatchChangeEvent(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+                );
+              }
+              await sleepDemo(charDelay);
+            } else {
+              await evalVal(
+                `window.__recordHelpers.dispatchChangeEvent(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+            }
+          } else {
+            await typeCharacters(targetText, charDelay);
+            const afterType = await evalVal<string | null>(
+              `window.__recordHelpers.getElementInfo(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})?.value ?? null`
+            );
+            if (afterType !== targetText) {
+              await evalVal(
+                `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(targetText)}, true)`
+              );
+            } else {
+              await evalVal(
+                `window.__recordHelpers.dispatchChangeEvent(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+              );
+            }
+          }
+
+          if (changedPointer && cursorEnabled) {
+            await setPointerState(s.endPointer ?? prevPointer);
+          }
+          await sleepDemo(s.duration ?? 300);
+          if (s.blur) {
+            await evalVal("window.__recordHelpers.blurActive()");
+          }
         } else {
-          if (cursorEnabled && s.moveTo !== false) {
-            await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+          const alreadyFocused = Boolean(info.isFocused);
+          const shouldMoveAndClick = !alreadyFocused && s.moveTo !== false;
+          const prevPointer = cursorMirror.type;
+          let changedPointer = false;
+
+          if (shouldMoveAndClick && cursorEnabled) {
+            await setPointerState(s.hoverPointer ?? "pointer", true);
+            changedPointer = true;
+            await moveCursorTo(
+              pt.x,
+              pt.y,
+              s.moveDuration ?? 260,
+              s.easing ?? "easeInOutCubic"
+            );
             cursorMirror.pressed = true;
             await evalVal("window.__recordHelpers.setCursorPressed(true)");
-            await sleepDemo(70);
+            await sleepDemo(60);
+          }
+          if (!alreadyFocused) {
+            await evalVal(
+              `window.__recordHelpers.focusElement(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)})`
+            );
           }
           const ok = await evalVal<boolean>(
             `window.__recordHelpers.setValue(${JSON.stringify(s.selector)}, ${JSON.stringify(s.frame ?? null)}, ${JSON.stringify(s.value)}, true)`
           );
           if (!ok) throw new Error(`Could not set value on "${s.selector}".`);
-          if (cursorEnabled && s.moveTo !== false) {
+          if (shouldMoveAndClick && cursorEnabled) {
             cursorMirror.pressed = false;
             await evalVal("window.__recordHelpers.setCursorPressed(false)");
+            await playClickRing(pt.x, pt.y, 200, clickEffectDefault);
+          }
+          if (changedPointer && cursorEnabled) {
+            await setPointerState(s.endPointer ?? prevPointer);
           }
           await sleepDemo(s.duration ?? 300);
           if (s.blur) {

@@ -406,5 +406,9 @@ describe("democorder remote URL support", () => {
     assert.equal(onScript.includes("function createOverlayScrollbarController("), true);
     assert.equal(onScript.includes("forceHideNative: false"), true);
     assert.equal(onScript.includes("#__record_scrollbar"), false);
+    assert.equal(onScript.includes("selectAllInput("), true);
+    assert.equal(onScript.includes("dispatchChangeEvent("), true);
+    assert.equal(onScript.includes("isTextTypeable:"), true);
+    assert.equal(onScript.includes("isFocused:"), true);
   });
 });
