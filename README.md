@@ -2,7 +2,7 @@
 
 > Scripted, reproducible web demo recordings.
 
-Headless Chrome CDP video recorder CLI for portable `recording.json` files created with [The Democorder](https://democorder.app).
+Headless Chrome CDP video recorder CLI for portable `recording.json` files created with [The Democorder Studio](https://studio.democorder.app) — part of [The Democorder](https://democorder.app).
 
 Reads the target `"url"` stored in each recording JSON (auto-converting CodePen 2.0 URLs to `*.codepen.dev`), runs the scripted interactions in headless Chrome 153+ via native CDP `Page.startScreenRecording`, and outputs an H.264 `.mp4`, a companion AV1 `-av1.mp4` (when supported by `ffmpeg`), and an `.avif` poster image.
 
@@ -33,13 +33,13 @@ Pass one or more local `recording.json` files or remote `http(s)://` JSON URLs:
 ```sh
 # Using npx (no install required)
 npx democorder path/to/recording.json
-npx democorder https://democorder.app/r/<recording-id>/demo.recording.json
-npx democorder https://democorder.app/r/<recording-id>/<share-token>/demo.recording.json
+npx democorder https://studio.democorder.app/r/<recording-id>/demo.recording.json
+npx democorder https://studio.democorder.app/r/<recording-id>/<share-token>/demo.recording.json
 
 # Or directly when installed
 democorder path/to/recording.json
-democorder https://democorder.app/r/<recording-id>/demo.recording.json
-democorder https://democorder.app/r/<recording-id>/<share-token>/demo.recording.json
+democorder https://studio.democorder.app/r/<recording-id>/demo.recording.json
+democorder https://studio.democorder.app/r/<recording-id>/<share-token>/demo.recording.json
 ```
 
 You can also record multiple files in one run (optionally in parallel with `--concurrency`):

@@ -4,6 +4,22 @@
   "description": "🌸 The Democorder CLI — Scripted, reproducible web demo recordings.",
   "type": "module",
   "license": "MIT",
+  "author": "Bramus <bramus@bram.us> (https://www.bram.us/)",
+  "homepage": "https://democorder.app",
+  "keywords": [
+    "democorder",
+    "demo",
+    "recorder",
+    "screen-recording",
+    "video",
+    "chrome",
+    "cdp",
+    "headless",
+    "mp4",
+    "av1",
+    "avif",
+    "cli"
+  ],
   "bin": {
     "democorder": "dist/cli/index.js"
   },

@@ -59,6 +59,11 @@ describe("democorder remote URL support", () => {
         res.end();
         return;
       }
+      if (url.pathname === "/redirect-301") {
+        res.writeHead(301, { Location: "/raw/coverflow.recording.json" });
+        res.end();
+        return;
+      }
       if (url.pathname === "/redirect-loop") {
         res.writeHead(302, { Location: "/redirect-loop" });
         res.end();
@@ -141,6 +146,10 @@ describe("democorder remote URL support", () => {
     const redirected = await loadRecordingJsonFile(`${baseUrl}/redirect-ok`);
     assert.equal(redirected.config.name, "Scroll Snap Coverflow");
     assert.equal(redirected.sourceUrl, `${baseUrl}/raw/coverflow.recording.json`);
+
+    const redirected301 = await loadRecordingJsonFile(`${baseUrl}/redirect-301`);
+    assert.equal(redirected301.config.name, "Scroll Snap Coverflow");
+    assert.equal(redirected301.sourceUrl, `${baseUrl}/raw/coverflow.recording.json`);
 
     const sanitized = await loadRecordingJsonFile(`${baseUrl}/polluted.json`);
     assert.equal(({}).polluted, undefined);
@@ -230,6 +239,8 @@ describe("democorder remote URL support", () => {
     assert.equal(help.stdout.startsWith(expectedPrefix), true);
     assert.match(help.stdout, /Chrome 153\+/);
     assert.match(help.stdout, /Page\.startScreenRecording/);
+    assert.match(help.stdout, /The Democorder Studio direct URLs/);
+    assert.doesNotMatch(help.stdout, /GitHub Gist raw links/);
     assert.match(help.stdout, /--verbose/);
     assert.match(help.stdout, /-q, --quiet/);
     assert.match(help.stdout, /--capture-speed/);
@@ -247,6 +258,15 @@ describe("democorder remote URL support", () => {
       localJson,
     ]);
     assert.equal(quiet.stdout.startsWith(expectedPrefix), false);
+
+    // postbuild preserves package metadata in dist/package.json while stripping democorder-lib
+    const distPkg = JSON.parse(
+      await fsp.readFile(path.resolve(__dirname, "../dist/package.json"), "utf8")
+    );
+    assert.equal(distPkg.homepage, "https://democorder.app");
+    assert.equal(distPkg.author, pkg.author);
+    assert.deepEqual(distPkg.keywords, pkg.keywords);
+    assert.equal(distPkg.dependencies?.["democorder-lib"], undefined);
   });
 
   it("resolves capture speed to 1x by default and validates --capture-speed bounds in CLI", async () => {

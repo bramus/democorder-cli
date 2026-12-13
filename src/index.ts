@@ -75,7 +75,7 @@ function printUsage(): void {
 Usage: democorder [options] <recording.json | url> [more ...]
 
 Records scripted, real-time 1x demo videos from portable recording.json files
-or remote http(s):// JSON URLs (such as GitHub Gist raw links).
+or remote http(s):// JSON URLs (such as The Democorder Studio direct URLs).
 Reads the target "url" field stored in each JSON file (auto-converting
 CodePen 2.0 URLs to *.codepen.dev), runs the scripted interactions in headless
 Chrome 153+ via native CDP Page.startScreenRecording, and outputs H.264 .mp4,
