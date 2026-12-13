@@ -8,7 +8,6 @@ import path from "node:path";
 import {
   estimateTotalDurationMs,
   extractRecordingStemFromUrl,
-  formatDuration,
   isRemoteRecordingUrl,
   isStepEnabled,
   validateRemoteRecordingUrl,
@@ -16,9 +15,16 @@ import {
 import { findChrome } from "./cdp.js";
 import { detectAv1Encoder, findFfmpeg } from "./encode.js";
 import {
+  createPalette,
+  formatDisplayPath,
   formatElapsed,
+  formatEstimate,
+  formatResolvedTarget,
+  formatSourceLabel,
   ProgressManager,
   sanitizeTerminalText,
+  shouldUseColor,
+  type ColorPalette,
   type ProgressVerbosity,
 } from "./progress.js";
 import {
@@ -65,8 +71,8 @@ function readCliVersion(): string {
 
 const CLI_VERSION = readCliVersion();
 
-function printBanner(): void {
-  console.log(`🌸 The Democorder v${CLI_VERSION}\n`);
+function printBanner(palette: ColorPalette): void {
+  console.log(`\n🌸 The Democorder ${palette.dim(`v${CLI_VERSION}`)}`);
 }
 
 function printUsage(): void {
@@ -260,7 +266,7 @@ function buildJobs(args: CliArgs): RecordJob[] {
         mp4Path: outPaths.mp4Path,
         av1Path: outPaths.av1Path,
         posterPath: outPaths.posterPath,
-        label: validated.href,
+        label: formatSourceLabel(validated.href, true),
       };
     }
 
@@ -289,7 +295,7 @@ function buildJobs(args: CliArgs): RecordJob[] {
     const parsedOut = path.parse(mp4Path);
     const av1Path = path.join(parsedOut.dir, `${parsedOut.name}-av1.mp4`);
     const posterPath = path.join(parsedOut.dir, `${parsedOut.name}.avif`);
-    const label = path.relative(process.cwd(), jsonPath) || parsedJson.base;
+    const label = formatSourceLabel(jsonPath, false);
 
     return { jsonPath, isRemoteUrl: false, mp4Path, av1Path, posterPath, label };
   });
@@ -299,30 +305,48 @@ async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   const jobs = buildJobs(args);
 
+  const palette = createPalette(shouldUseColor(process.stdout));
+
   if (args.verbosity !== "quiet") {
-    printBanner();
+    printBanner(palette);
   }
 
   if (args.dryRun) {
-    console.log(`Validating ${jobs.length} recording source(s)...`);
+    if (args.verbosity !== "quiet") {
+      console.log(palette.dim(`Validating ${jobs.length} recording source(s)...`));
+    }
     for (const job of jobs) {
-      const { config, resolvedUrl, urlNote } = await loadRecordingJsonFile(
-        job.jsonPath,
-        { urlOverride: args.urlOverride, baseUrl: args.baseUrl }
-      );
+      const { config, resolvedUrl, urlKind, urlNote, sourceUrl } =
+        await loadRecordingJsonFile(job.jsonPath, {
+          urlOverride: args.urlOverride,
+          baseUrl: args.baseUrl,
+        });
       const outPaths = resolveJobOutputPaths(job, config);
+      const displayLabel =
+        job.isRemoteUrl && sourceUrl
+          ? formatSourceLabel(sourceUrl, true)
+          : job.label;
       const enabledStepsCount = config.steps.filter((s) => isStepEnabled(s)).length;
       const estMs = estimateTotalDurationMs(config);
-      const estSuffix = estMs > 0 ? `, ~${formatDuration(estMs)}` : "";
+      const estSuffix = estMs > 0 ? `, ~${formatEstimate(estMs)}` : "";
+      const stepWord =
+        enabledStepsCount === 1 && config.steps.length === 1 ? "step" : "steps";
       const stepCountLabel =
         enabledStepsCount === config.steps.length
-          ? `${config.steps.length} steps${estSuffix}`
-          : `${enabledStepsCount}/${config.steps.length} steps enabled${estSuffix}`;
+          ? `${config.steps.length} ${stepWord}${estSuffix}`
+          : `${enabledStepsCount}/${config.steps.length} ${stepWord}${estSuffix}`;
+      const target = formatResolvedTarget(resolvedUrl, urlKind);
+      const displayOut = sanitizeTerminalText(formatDisplayPath(outPaths.mp4Path));
       console.log(
-        `  ✓ ${sanitizeTerminalText(job.label)} → ${sanitizeTerminalText(resolvedUrl)}${urlNote ? ` (${sanitizeTerminalText(urlNote)})` : ""} (${stepCountLabel}) → ${path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path}`
+        `${palette.green("✔")} ${palette.cyan(sanitizeTerminalText(displayLabel))} ${palette.dim(`(${stepCountLabel})`)} ${palette.dim("→")} ${sanitizeTerminalText(target.display)} ${palette.dim("→")} ${palette.cyan(displayOut)}`
       );
+      if (args.verbosity === "verbose" && urlNote) {
+        console.log(`  ${palette.dim(`· ${sanitizeTerminalText(urlNote)}`)}`);
+      }
     }
-    console.log("All recording sources are valid.");
+    if (args.verbosity !== "quiet") {
+      console.log(`\n${palette.done("All recording sources are valid.")}`);
+    }
     process.exit(0);
   }
 
@@ -331,14 +355,18 @@ async function main(): Promise<void> {
   const av1Encoder = args.encodeAv1 ? detectAv1Encoder(ffmpegBin) : null;
   const workerCount = Math.min(args.concurrency, jobs.length);
 
-  if (args.verbosity !== "quiet") {
+  if (args.verbosity === "verbose") {
     const av1Info = !args.encodeAv1
       ? ""
       : av1Encoder
         ? ` (AV1: ${av1Encoder})`
         : " (AV1: unavailable)";
-    console.log(`Chrome: ${chromeBin}`);
-    console.log(`ffmpeg: ${ffmpegBin}${av1Info}`);
+    console.log(`  ${palette.dim(`· Chrome: ${sanitizeTerminalText(chromeBin)}`)}`);
+    console.log(`  ${palette.dim(`· ffmpeg: ${sanitizeTerminalText(ffmpegBin)}${av1Info}`)}`);
+  } else if (args.verbosity !== "quiet" && args.encodeAv1 && !av1Encoder) {
+    console.log(
+      palette.dim("Note: AV1 encoder unavailable in ffmpeg; skipping -av1.mp4.")
+    );
   }
 
   const batchStartMs = performance.now();
@@ -384,9 +412,19 @@ async function main(): Promise<void> {
   }
 
   if (jobs.length > 1) {
-    console.log(
-      `\nFinished: ${jobs.length - failures.length}/${jobs.length} recording(s) succeeded in ${formatElapsed(performance.now() - batchStartMs)}.`
-    );
+    const elapsed = formatElapsed(performance.now() - batchStartMs);
+    const succeeded = jobs.length - failures.length;
+    if (failures.length === 0) {
+      if (args.verbosity !== "quiet") {
+        console.log(
+          `\n${palette.done(`Done in ${elapsed}`)} ${palette.dim(`(${succeeded}/${jobs.length} recordings)`)}`
+        );
+      }
+    } else {
+      console.log(
+        `\n${palette.red(`Finished: ${succeeded}/${jobs.length} recording(s) succeeded`)} ${palette.dim(`in ${elapsed}.`)}`
+      );
+    }
   }
   if (failures.length > 0) {
     process.exit(1);

@@ -15,7 +15,6 @@ import {
   estimateStepDurationMs,
   estimateTotalDurationMs,
   extractRecordingStemFromUrl,
-  formatDuration,
   isFocusedElementSelector,
   isRemoteRecordingUrl,
   isStepEnabled,
@@ -35,12 +34,14 @@ import {
   type EasingName,
   type PointerType,
   type RecordingConfig,
+  type SourceUrlKind,
   type Waypoint,
 } from "democorder-lib";
 import { buildPageBootstrapScript, type InitialCursorState } from "./bootstrap.js";
 import {
   assertSupportedChromeVersion,
   createCdpSession,
+  formatBrowserLabel,
   launchChrome,
   MIN_CHROME_MAJOR_VERSION,
   sleep,
@@ -55,7 +56,12 @@ import {
 } from "./encode.js";
 import {
   createNoopJobProgressReporter,
+  formatDisplayPath,
+  formatEstimate,
+  formatResolvedTarget,
+  formatSourceLabel,
   formatStepDescription,
+  sanitizeTerminalText,
   type JobProgressReporter,
 } from "./progress.js";
 
@@ -456,7 +462,7 @@ export function resolveTargetUrl(
   configUrl: string | undefined,
   urlOverride?: string,
   baseUrl?: string
-): { url: string; candidates: string[]; note?: string } {
+): { url: string; candidates: string[]; kind: SourceUrlKind; note?: string } {
   const chosen = (urlOverride ?? configUrl ?? "").trim();
   if (!chosen) {
     throw new Error(
@@ -472,13 +478,14 @@ export function resolveTargetUrl(
     }
     const base = convertSourceUrl(baseUrl);
     const joined = new URL(chosen, base.previewUrl).toString();
-    return { url: joined, candidates: [joined] };
+    return { url: joined, candidates: [joined], kind: "relative" };
   }
 
   const converted = convertSourceUrl(chosen);
   return {
     url: converted.previewUrl,
     candidates: converted.previewUrls,
+    kind: converted.kind,
     note: converted.converted ? converted.note : undefined,
   };
 }
@@ -526,6 +533,7 @@ export async function loadRecordingJsonFile(
   config: RecordingConfig;
   resolvedUrl: string;
   candidates: string[];
+  urlKind: SourceUrlKind;
   urlNote?: string;
   sourceUrl?: string;
 }> {
@@ -567,10 +575,11 @@ export async function loadRecordingJsonFile(
   const {
     url: resolvedUrl,
     candidates,
+    kind: urlKind,
     note: urlNote,
   } = resolveTargetUrl(sanitized.url, options.urlOverride, options.baseUrl);
 
-  return { config: sanitized, resolvedUrl, candidates, urlNote, sourceUrl };
+  return { config: sanitized, resolvedUrl, candidates, urlKind, urlNote, sourceUrl };
 }
 
 export async function recordJob(
@@ -581,10 +590,10 @@ export async function recordJob(
   const progress = options.progress ?? createNoopJobProgressReporter();
 
   let config: RecordingConfig;
-  let candidates: string[];
-  let urlNote: string | undefined;
   let outPaths: { mp4Path: string; av1Path: string; posterPath: string };
   let resolvedUrl: string;
+  let enabledSteps: RecordingConfig["steps"];
+  let totalEstimatedMs: number;
 
   try {
     progress.onStart(
@@ -595,16 +604,37 @@ export async function recordJob(
       baseUrl: options.baseUrl,
     });
     config = loaded.config;
-    candidates = loaded.candidates;
-    urlNote = loaded.urlNote;
     outPaths = resolveJobOutputPaths(job, config);
+    enabledSteps = config.steps.filter((s) => isStepEnabled(s));
+    totalEstimatedMs = estimateTotalDurationMs(config);
 
-    if (candidates.length > 1) {
-      progress.onLoadUpdate("Resolving target URL...");
+    const displayLabel =
+      job.isRemoteUrl && loaded.sourceUrl
+        ? formatSourceLabel(loaded.sourceUrl, true)
+        : job.label;
+    progress.onJobLoaded({
+      label: displayLabel,
+      name: config.name,
+      enabledStepsCount: enabledSteps.length,
+      totalStepsCount: config.steps.length,
+      estimatedDurationMs: totalEstimatedMs,
+    });
+
+    const initialTarget = formatResolvedTarget(loaded.resolvedUrl, loaded.urlKind);
+    if (loaded.candidates.length > 1) {
+      progress.startPhase("resolve", `Resolving ${initialTarget.label}...`);
     }
-    resolvedUrl = await resolveReachableTargetUrl(candidates);
-    if (candidates.length > 1 && resolvedUrl !== candidates[0]) {
-      progress.onInfo(`Target URL fallback: ${resolvedUrl}`);
+    resolvedUrl = await resolveReachableTargetUrl(loaded.candidates);
+    const usedFallback =
+      loaded.candidates.length > 1 && resolvedUrl !== loaded.candidates[0];
+    const resolvedTarget = formatResolvedTarget(resolvedUrl, loaded.urlKind);
+    progress.completePhase("resolve", `Resolved ${resolvedTarget.label}`, {
+      target: { text: resolvedTarget.display, style: "plain" },
+      detail: usedFallback ? "(private)" : undefined,
+    });
+    progress.onInfo(`URL: ${resolvedUrl}`);
+    if (usedFallback) {
+      progress.onInfo("Primary preview URL was unreachable; using private fallback");
     }
   } catch (err) {
     progress.failPhase();
@@ -656,29 +686,10 @@ export async function recordJob(
     ? config.hide.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
     : [];
   const extraFlags = validateChromeFlags(config.chromeFlags);
-  const enabledSteps = config.steps.filter((s) => isStepEnabled(s));
-  const totalEstimatedMs = estimateTotalDurationMs(config);
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-"));
   const profileDir = path.join(tmpDir, "chrome-profile");
   await fsp.mkdir(profileDir, { recursive: true });
-
-  progress.onJobReady({
-    label: job.label,
-    name: config.name,
-    resolvedUrl,
-    urlNote,
-    viewportWidth,
-    viewportHeight,
-    outputWidth,
-    outputHeight,
-    fps,
-    dpr,
-    enabledStepsCount: enabledSteps.length,
-    totalStepsCount: config.steps.length,
-    estimatedDurationMs: totalEstimatedMs,
-    outPath: outPaths.mp4Path,
-  });
 
   let chrome: ChildProcess | null = null;
   let cdp: CdpSession | null = null;
@@ -760,7 +771,10 @@ export async function recordJob(
     await send("Page.addScriptToEvaluateOnNewDocument", {
       source: bootstrapScript,
     });
-    progress.completePhase("launch", "Chrome ready");
+    const browserLabel = formatBrowserLabel(browserVersion.product);
+    progress.completePhase("launch", `Launched ${browserLabel}`, {
+      detail: `(headless, ${viewportWidth}×${viewportHeight} @ ${dpr}×, ${fps} fps)`,
+    });
 
     progress.startPhase("prepare", "Loading page...");
     const loadPromise = once("Page.loadEventFired", 30000);
@@ -851,7 +865,7 @@ export async function recordJob(
     await evalVal("window.__recordHelpers.nudgeRepaint()").catch(() => {});
     const tStartPerf = performance.now();
     await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
-    progress.completePhase("prepare", "Page ready");
+    progress.completePhase("prepare", "Page ready", { verboseOnly: true });
 
     const cursorMirror: InitialCursorState = { ...initialCursor };
     let explicitPosterBuf: Buffer | null = null;
@@ -1133,7 +1147,8 @@ export async function recordJob(
     const defaultScroller = config.scroller ?? null;
     const defaultAxis = config.axis ?? "auto";
     const stepWord = enabledSteps.length === 1 ? "step" : "steps";
-    const estSuffix = totalEstimatedMs > 0 ? ` (~${formatDuration(totalEstimatedMs)})` : "";
+    const estSuffix =
+      totalEstimatedMs > 0 ? ` (~${formatEstimate(totalEstimatedMs)})` : "";
     const speedSuffix = captureSpeed < 1 ? ` @ ${captureSpeed}×` : "";
     progress.startPhase(
       "record",
@@ -2255,18 +2270,61 @@ export async function recordJob(
 
     const totalOutputFrames = Math.max(1, Math.round(totalDurationSec * fps));
     const durationSec = (totalOutputFrames / fps).toFixed(1);
-    const speedTag = captureSpeed < 1 ? `, ${captureSpeed}× capture` : "";
-    progress.completePhase(
-      "record",
-      `Recorded ${enabledSteps.length} ${stepWord} · ${durationSec}s (${formatBytes(rawCaptureBytes)} native AV1${speedTag})`
+    const disabledCount = config.steps.length - enabledSteps.length;
+    const recordedCountLabel =
+      disabledCount === 0
+        ? `${enabledSteps.length}/${enabledSteps.length} ${stepWord}`
+        : `${enabledSteps.length}/${config.steps.length} steps`;
+    const recordExtras: string[] = [];
+    if (disabledCount > 0) recordExtras.push(`${disabledCount} disabled`);
+    if (captureSpeed < 1) recordExtras.push(`${captureSpeed}× capture`);
+    const recordDetail =
+      recordExtras.length > 0
+        ? `via Page.startScreenRecording (${recordExtras.join(", ")})`
+        : "via Page.startScreenRecording";
+    progress.completePhase("record", `Recorded ${recordedCountLabel}`, {
+      detail: recordDetail,
+    });
+    progress.onInfo(
+      `Captured ${durationSec}s (${totalOutputFrames} frames, ${formatBytes(rawCaptureBytes)} native AV1)`
     );
 
     const posterSourceBuf = explicitPosterBuf ?? initialPosterBuf;
+    const parsedOut = path.parse(outPaths.mp4Path);
+    const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
+    const framesDisplay = `${formatDisplayPath(framesDir)}/`;
+    const willEncodeAv1 = options.encodeAv1 && Boolean(options.av1Encoder);
+    const willSavePoster = options.generatePoster && Boolean(posterSourceBuf);
+
+    const plannedOutputs: Array<{ label: string; displayPath: string }> = [];
+    if (options.keepFrames) {
+      plannedOutputs.push({ label: "Saved frames", displayPath: framesDisplay });
+    }
+    plannedOutputs.push({
+      label: "Encoded H.264",
+      displayPath: formatDisplayPath(outPaths.mp4Path),
+    });
+    if (willEncodeAv1) {
+      plannedOutputs.push({
+        label: "Encoded AV1",
+        displayPath: formatDisplayPath(outPaths.av1Path),
+      });
+    }
+    if (willSavePoster) {
+      plannedOutputs.push({
+        label: "Saved poster",
+        displayPath: formatDisplayPath(outPaths.posterPath),
+      });
+    }
+    const outputLabelWidth = Math.max(
+      ...plannedOutputs.map((o) => sanitizeTerminalText(o.label).length)
+    );
+    const outputPathWidth = Math.max(
+      ...plannedOutputs.map((o) => sanitizeTerminalText(o.displayPath).length)
+    );
+    const outputGap = plannedOutputs.length > 1 ? 2 : 1;
 
     if (options.keepFrames) {
-      const parsedOut = path.parse(outPaths.mp4Path);
-      const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
-      const relFramesDir = path.relative(process.cwd(), framesDir) || framesDir;
       progress.startPhase("saveFrames", `Extracting ${totalOutputFrames} frames...`);
       const savedCount = await extractFramesFromVideo({
         ffmpegBin: options.ffmpegBin,
@@ -2285,10 +2343,16 @@ export async function recordJob(
           );
         },
       });
-      progress.completePhase(
-        "saveFrames",
-        `Saved ${savedCount} frames → ${relFramesDir}/`
-      );
+      progress.completePhase("saveFrames", "Saved frames", {
+        target: {
+          text: framesDisplay,
+          style: "file",
+          labelWidth: outputLabelWidth,
+          targetWidth: outputPathWidth,
+          gap: outputGap,
+        },
+        detail: `(${savedCount} ${savedCount === 1 ? "PNG" : "PNGs"})`,
+      });
     }
 
     const { mp4Size, av1Size, posterSize } = await encodeMediaOutputs({
@@ -2309,15 +2373,25 @@ export async function recordJob(
       posterPath: outPaths.posterPath,
       onStageStart: (stage, msg) => progress.startPhase(stage, msg),
       onEncodeProgress: (info) => progress.onEncodeProgress(info),
-      onStageComplete: (stage, summary) => progress.completePhase(stage, summary),
+      onStageComplete: (stage, info) =>
+        progress.completePhase(stage, info.label, {
+          target: {
+            text: formatDisplayPath(info.outputPath),
+            style: "file",
+            labelWidth: outputLabelWidth,
+            targetWidth: outputPathWidth,
+            gap: outputGap,
+          },
+          detail: `(${formatBytes(info.sizeBytes)})`,
+        }),
     });
 
-    const av1Summary = av1Size !== null ? `, AV1 ${formatBytes(av1Size)}` : "";
-    const posterSummary =
-      posterSize !== null ? `, poster ${formatBytes(posterSize)}` : "";
-    const relOut = path.relative(process.cwd(), outPaths.mp4Path) || outPaths.mp4Path;
+    const sizeParts = [`H.264 ${formatBytes(mp4Size)}`];
+    if (av1Size !== null) sizeParts.push(`AV1 ${formatBytes(av1Size)}`);
+    if (posterSize !== null) sizeParts.push(`poster ${formatBytes(posterSize)}`);
+    const displayOut = formatDisplayPath(outPaths.mp4Path);
     progress.onComplete(
-      `${relOut} (${outputWidth}×${outputHeight}, ${durationSec}s, ${totalOutputFrames}f, H.264 ${formatBytes(mp4Size)}${av1Summary}${posterSummary})`,
+      `${displayOut} (${sizeParts.join(", ")})`,
       performance.now() - jobStartMs
     );
   } catch (err) {

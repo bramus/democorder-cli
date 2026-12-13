@@ -20,6 +20,17 @@ export function parseChromeMajorVersion(product: unknown): number | null {
 }
 
 /**
+ * Formats a concise browser label from a CDP `Browser.getVersion` product
+ * string (e.g. `"Chrome 153"` or `"Chromium 154"`).
+ */
+export function formatBrowserLabel(product: unknown): string {
+  const isChromium = typeof product === "string" && /^chromium\//i.test(product);
+  const name = isChromium ? "Chromium" : "Chrome";
+  const major = parseChromeMajorVersion(product);
+  return major !== null ? `${name} ${major}` : name;
+}
+
+/**
  * Verifies the connected Chrome/Chromium binary meets the Chrome 153+ minimum
  * required for native CDP `Page.startScreenRecording`.
  */

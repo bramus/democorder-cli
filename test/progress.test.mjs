@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { formatBytes } from "../dist/cli/encode.js";
 import {
   createFfmpegProgressParser,
+  formatDisplayPath,
   formatElapsed,
+  formatEstimate,
+  formatResolvedTarget,
+  formatSourceLabel,
   formatStepDescription,
   ProgressManager,
   renderProgressBar,
@@ -44,6 +49,122 @@ describe("progress helpers", () => {
     assert.equal(formatElapsed(65000), "1m 05s");
     assert.equal(formatElapsed(3665000), "1h 01m");
     assert.equal(formatElapsed(Number.NaN), "0.0s");
+  });
+
+  it("formats concise duration estimates and byte sizes", () => {
+    assert.equal(formatEstimate(300), "300ms");
+    assert.equal(formatEstimate(1000), "1.0s");
+    assert.equal(formatEstimate(4000), "4.0s");
+    assert.equal(formatEstimate(12500), "12.5s");
+    assert.equal(formatEstimate(65000), "1m 05s");
+
+    assert.equal(formatBytes(512), "512 B");
+    assert.equal(formatBytes(Math.round(4.2 * 1024)), "4.2 KB");
+    assert.equal(formatBytes(24 * 1024), "24 KB");
+    assert.equal(formatBytes(168 * 1024 + 200), "168 KB");
+    assert.equal(formatBytes(412 * 1024), "412 KB");
+    assert.equal(formatBytes(Math.round(1023.9 * 1024)), "1.00 MB");
+    assert.equal(formatBytes(Math.round(1.42 * 1024 * 1024)), "1.42 MB");
+    assert.equal(formatBytes(Math.round(12.5 * 1024 * 1024)), "12.5 MB");
+  });
+
+  it("formats compact source labels without leaking remote share tokens or queries", () => {
+    assert.equal(
+      formatSourceLabel(
+        "https://democorder.app/r/rec-3757ab003555b341/nF75K2BGn6_xUOTPWgVz5MSMtd2ngjA4/the-little-book-of-handy-html-in-canvas.recording.json",
+        true
+      ),
+      "the-little-book-of-handy-html-in-canvas.recording.json"
+    );
+    assert.equal(
+      formatSourceLabel(
+        "https://studio.democorder.app/r/rec-8f3a/coverflow.recording.json",
+        true
+      ),
+      "coverflow.recording.json"
+    );
+    assert.equal(
+      formatSourceLabel("https://example.com/api/recording?token=secret", true),
+      "example.com/api/recording"
+    );
+    assert.equal(
+      formatSourceLabel("https://example.com/bad%1b%5b31m.recording.json", true),
+      "bad.recording.json"
+    );
+    assert.equal(
+      formatSourceLabel("/work/demos/coverflow.recording.json", false, "/work/demos"),
+      "coverflow.recording.json"
+    );
+    assert.equal(
+      formatSourceLabel("/work/demos/sub/coverflow.recording.json", false, "/work/demos"),
+      "sub/coverflow.recording.json"
+    );
+    assert.equal(
+      formatSourceLabel("/tmp/other/coverflow.recording.json", false, "/work/demos"),
+      "coverflow.recording.json"
+    );
+  });
+
+  it("formats display paths with ./ prefix inside cwd", () => {
+    assert.equal(
+      formatDisplayPath("/work/demos/coverflow.mp4", "/work/demos"),
+      "./coverflow.mp4"
+    );
+    assert.equal(
+      formatDisplayPath("/work/demos/out/coverflow.mp4", "/work/demos"),
+      "./out/coverflow.mp4"
+    );
+    assert.equal(
+      formatDisplayPath("/work/out/coverflow.mp4", "/work/demos"),
+      "../out/coverflow.mp4"
+    );
+    assert.equal(
+      formatDisplayPath("/tmp/a.mp4", "/Users/someone/very/deep/nested/dir"),
+      "/tmp/a.mp4"
+    );
+  });
+
+  it("formats resolved target URLs concisely by source kind", () => {
+    assert.deepEqual(
+      formatResolvedTarget(
+        "https://01a20a8f-0429-7d14-afc7-814ea018c9d9.codepen.dev/?animations=run&type=embed",
+        "codepen-v2"
+      ),
+      {
+        label: "CodePen 2.0",
+        display: "01a20a8f-0429-7d14-afc7-814ea018c9d9.codepen.dev",
+      }
+    );
+    assert.deepEqual(
+      formatResolvedTarget("https://8f3a9c.codepen.dev/", "codepen-dev"),
+      { label: "CodePen 2.0", display: "8f3a9c.codepen.dev" }
+    );
+    assert.deepEqual(
+      formatResolvedTarget(
+        "https://codepen.io/bramus/embed/abcXYZ?default-tab=result",
+        "codepen-v1"
+      ),
+      { label: "CodePen 1.0", display: "codepen.io/bramus/embed/abcXYZ" }
+    );
+    assert.deepEqual(
+      formatResolvedTarget("https://example.com/", "generic"),
+      { label: "URL", display: "example.com" }
+    );
+    assert.deepEqual(
+      formatResolvedTarget("https://example.com/demo?theme=dark", "generic"),
+      { label: "URL", display: "example.com/demo?theme=dark" }
+    );
+    assert.deepEqual(
+      formatResolvedTarget(
+        `https://example.com/demo?${"a=1&".repeat(30)}`,
+        "generic"
+      ),
+      { label: "URL", display: "example.com/demo?…" }
+    );
+    assert.deepEqual(
+      formatResolvedTarget("http://127.0.0.1:5173/demo.html", "relative"),
+      { label: "URL", display: "127.0.0.1:5173/demo.html" }
+    );
   });
 
   it("renders clamped progress bars", () => {
@@ -126,7 +247,7 @@ describe("ffmpeg -progress parser", () => {
 });
 
 describe("ProgressManager", () => {
-  it("renders animated single-job progress in TTY mode and settles each phase cleanly", () => {
+  it("renders animated single-job progress in TTY mode and settles into the compact checklist", () => {
     let clock = 0;
     const stdout = createMockStream({ isTTY: true, columns: 100 });
     const stderr = createMockStream({ isTTY: true, columns: 100 });
@@ -144,50 +265,55 @@ describe("ProgressManager", () => {
       now: () => clock,
     });
 
-    const job = manager.createJobReporter(1, "demo.recording.json");
-    job.onStart("Loading demo.recording.json...");
-    assert.match(stdout.output, /Loading demo\.recording\.json\.\.\./);
+    const job = manager.createJobReporter(1, "coverflow.recording.json");
+    job.onStart("Downloading coverflow.recording.json...");
+    assert.match(stdout.output, /Downloading coverflow\.recording\.json\.\.\./);
 
     clock = 200;
-    job.onJobReady({
-      label: "demo.recording.json",
+    job.onJobLoaded({
+      label: "coverflow.recording.json",
       name: "Cover Flow",
-      resolvedUrl: "https://example.com/demo",
-      viewportWidth: 960,
-      viewportHeight: 720,
-      outputWidth: 1920,
-      outputHeight: 1440,
-      fps: 30,
-      dpr: 2,
-      enabledStepsCount: 2,
-      totalStepsCount: 2,
-      estimatedDurationMs: 1500,
-      outPath: "/tmp/demo.mp4",
+      enabledStepsCount: 6,
+      totalStepsCount: 6,
+      estimatedDurationMs: 4000,
+    });
+
+    job.startPhase("resolve", "Resolving CodePen 2.0...");
+    job.completePhase("resolve", "Resolved CodePen 2.0", {
+      target: { text: "8f3a9c.codepen.dev", style: "plain" },
     });
 
     job.startPhase("launch", "Launching headless Chrome...");
     clock = 900;
-    job.completePhase("launch", "Chrome ready");
+    job.completePhase("launch", "Launched Chrome 153", {
+      detail: "(headless, 960×540 @ 2×, 60 fps)",
+    });
 
-    job.startPhase("record", "Recording 2 steps (~1.50s)...");
+    job.startPhase("prepare", "Loading page...");
+    clock = 1200;
+    job.completePhase("prepare", "Page ready", { verboseOnly: true });
+
+    job.startPhase("record", "Recording 6 steps (~4.0s)...");
     job.onStepStart({
       index: 1,
-      total: 2,
+      total: 6,
       action: "click",
       actionLabel: "Click",
       summary: ".start",
       estimatedMs: 500,
       completedEstimatedMs: 0,
-      totalEstimatedMs: 1500,
+      totalEstimatedMs: 4000,
       recordingElapsedMs: 100,
       rawFrames: 4,
     });
-    assert.match(stdout.output, /Recording \[.*\] 1\/2 · Click \.start/);
+    assert.match(stdout.output, /Recording \[.*\] 1\/6 · Click \.start/);
 
     clock = 2400;
-    job.completePhase("record", "Recorded 2 steps · 1.5s (45 frames, 38 raw)");
+    job.completePhase("record", "Recorded 6/6 steps", {
+      detail: "via Page.startScreenRecording",
+    });
 
-    job.startPhase("encodeH264", "Encoding H.264 (45 frames)...");
+    job.startPhase("encodeH264", "Encoding H.264...");
     job.onEncodeProgress({
       codec: "h264",
       encoderLabel: "H.264",
@@ -211,18 +337,80 @@ describe("ProgressManager", () => {
     assert.match(stdout.output, /67% \(30\/45f · 2\.1x\)/);
 
     clock = 3600;
-    job.completePhase("encodeH264", "Encoded H.264 · 128.0 KB");
-    job.onComplete("demo.mp4 (1920×1440, 1.5s)", 3600);
+    const align = { labelWidth: 13, targetWidth: 19, gap: 2 };
+    job.completePhase("encodeH264", "Encoded H.264", {
+      target: { text: "./coverflow.mp4", style: "file", ...align },
+      detail: "(412 KB)",
+    });
+    job.completePhase("encodeAv1", "Encoded AV1", {
+      target: { text: "./coverflow-av1.mp4", style: "file", ...align },
+      detail: "(168 KB)",
+    });
+    job.completePhase("poster", "Saved poster", {
+      target: { text: "./coverflow.avif", style: "file", ...align },
+      detail: "(24 KB)",
+    });
+    job.onComplete("./coverflow.mp4 (H.264 412 KB, AV1 168 KB, poster 24 KB)", 4900);
     manager.dispose();
 
-    assert.match(stdout.output, /▶ Recording demo\.recording\.json — Cover Flow/);
-    assert.match(stdout.output, /✓ Chrome ready \(0\.7s\)/);
-    assert.match(stdout.output, /✓ Recorded 2 steps · 1\.5s \(45 frames, 38 raw\)/);
-    assert.match(stdout.output, /✓ Encoded H\.264 · 128\.0 KB \(1\.2s\)/);
-    assert.match(stdout.output, /✓ demo\.mp4 \(1920×1440, 1\.5s\) · 3\.6s total/);
+    // Replay single-line clears (\r\x1b[2K) to inspect the final settled lines
+    const settled = stdout.output
+      .split("\n")
+      .map((line) => line.split("\r\x1b[2K").pop())
+      .join("\n");
+
+    assert.equal(
+      settled,
+      [
+        "✔ Loaded coverflow.recording.json (6 steps, ~4.0s)",
+        "✔ Resolved CodePen 2.0 → 8f3a9c.codepen.dev",
+        "✔ Launched Chrome 153 (headless, 960×540 @ 2×, 60 fps)",
+        "✔ Recorded 6/6 steps via Page.startScreenRecording",
+        "✔ Encoded H.264  → ./coverflow.mp4      (412 KB)",
+        "✔ Encoded AV1    → ./coverflow-av1.mp4  (168 KB)",
+        "✔ Saved poster   → ./coverflow.avif     (24 KB)",
+        "",
+        "Done in 4.9s",
+        "",
+      ].join("\n")
+    );
+    assert.doesNotMatch(settled, /Page ready/);
   });
 
-  it("emits clean plain-text milestones without ANSI codes in non-TTY mode", () => {
+  it("sanitizes untrusted fields before applying ANSI colors", () => {
+    const stdout = createMockStream({ isTTY: true, columns: 120 });
+    const manager = new ProgressManager({
+      totalJobs: 1,
+      workerCount: 1,
+      verbosity: "normal",
+      stdout,
+      isTTY: false,
+      useColor: true,
+      tickIntervalMs: 0,
+    });
+
+    const job = manager.createJobReporter(1, "evil.json");
+    job.onJobLoaded({
+      label: "evil\x1b[2J.recording.json",
+      enabledStepsCount: 1,
+      totalStepsCount: 1,
+      estimatedDurationMs: 500,
+    });
+    job.completePhase("resolve", "Resolved URL", {
+      target: { text: "example.com/\x1b]52;c;abc\x07ok", style: "plain" },
+      detail: "(\x1b[31mprivate\x1b[0m)",
+    });
+    job.onComplete("./evil.mp4 (H.264 10 KB)", 1200);
+    manager.dispose();
+
+    assert.equal(stdout.output.includes("\x1b[2J"), false);
+    assert.equal(stdout.output.includes("\x1b]52"), false);
+    assert.equal(stdout.output.includes("\x1b[31m"), false);
+    assert.match(stdout.output, /\x1b\[32m✔\x1b\[0m Loaded \x1b\[36mevil\.recording\.json\x1b\[0m/);
+    assert.match(stdout.output, /\x1b\[1;33mDone in 1\.2s\x1b\[0m/);
+  });
+
+  it("emits clean plain-text milestones without ANSI codes in non-TTY verbose mode", () => {
     let clock = 0;
     const stdout = createMockStream({ isTTY: false });
     const stderr = createMockStream({ isTTY: false });
@@ -238,20 +426,19 @@ describe("ProgressManager", () => {
     });
 
     const job = manager.createJobReporter(1, "demo.json");
-    job.onJobReady({
+    job.onJobLoaded({
       label: "demo.json",
-      resolvedUrl: "https://example.com/",
-      viewportWidth: 960,
-      viewportHeight: 720,
-      outputWidth: 960,
-      outputHeight: 720,
-      fps: 30,
-      dpr: 1,
+      name: "Demo Title",
       enabledStepsCount: 1,
       totalStepsCount: 1,
       estimatedDurationMs: 600,
-      outPath: "/tmp/demo.mp4",
     });
+    job.completePhase("resolve", "Resolved URL", {
+      target: { text: "example.com", style: "plain" },
+    });
+    job.startPhase("prepare", "Loading page...");
+    clock = 400;
+    job.completePhase("prepare", "Page ready", { verboseOnly: true });
     job.startPhase("record", "Recording 1 step (~600ms)...");
     job.onStepStart({
       index: 1,
@@ -265,7 +452,7 @@ describe("ProgressManager", () => {
       recordingElapsedMs: 0,
       rawFrames: 1,
     });
-    clock = 600;
+    clock = 1000;
     job.onStepEnd(
       {
         index: 1,
@@ -281,8 +468,10 @@ describe("ProgressManager", () => {
       },
       600
     );
-    job.completePhase("record", "Recorded 1 step · 0.6s (18 frames, 18 raw)");
-    job.startPhase("encodeH264", "Encoding H.264 (18 frames)...");
+    job.completePhase("record", "Recorded 1/1 step", {
+      detail: "via Page.startScreenRecording",
+    });
+    job.startPhase("encodeH264", "Encoding H.264...");
     job.onEncodeProgress({
       codec: "h264",
       encoderLabel: "H.264",
@@ -292,17 +481,25 @@ describe("ProgressManager", () => {
       speed: "3.0x",
       finalizing: false,
     });
-    clock = 900;
-    job.completePhase("encodeH264", "Encoded H.264 · 40.0 KB");
-    job.onComplete("demo.mp4 (960×720)", 900);
+    clock = 1300;
+    job.completePhase("encodeH264", "Encoded H.264", {
+      target: { text: "./demo.mp4", style: "file" },
+      detail: "(40 KB)",
+    });
+    job.onComplete("./demo.mp4 (H.264 40 KB)", 1300);
     manager.dispose();
 
     assert.equal(stdout.output.includes("\x1b"), false);
     assert.equal(stdout.output.includes("\r"), false);
+    assert.match(stdout.output, /✔ Loaded demo\.json \(1 step, ~600ms\)/);
+    assert.match(stdout.output, /  · Name: Demo Title/);
+    assert.match(stdout.output, /✔ Resolved URL → example\.com\n/);
+    assert.match(stdout.output, /✔ Page ready · 0\.4s/);
     assert.match(stdout.output, /• Recording 1 step \(~600ms\)\.\.\./);
-    assert.match(stdout.output, /· \[1\/1\] Wait 600ms/);
-    assert.match(stdout.output, /· H\.264: 50% \(10\/18f, 3\.0x\)/);
-    assert.match(stdout.output, /✓ Encoded H\.264 · 40\.0 KB \(0\.3s\)/);
+    assert.match(stdout.output, /  · \[1\/1\] Wait 600ms/);
+    assert.match(stdout.output, /  · H\.264: 50% \(10\/18f, 3\.0x\)/);
+    assert.match(stdout.output, /✔ Encoded H\.264 → \.\/demo\.mp4 \(40 KB\) · 0\.3s/);
+    assert.match(stdout.output, /\nDone in 1\.3s\n$/);
   });
 
   it("suppresses intermediate progress in quiet mode while preserving completion and errors", () => {
@@ -323,8 +520,8 @@ describe("ProgressManager", () => {
     const job1 = manager.createJobReporter(1, "ok.json");
     job1.onStart("Loading...");
     job1.startPhase("launch", "Launching...");
-    job1.completePhase("launch", "Chrome ready");
-    job1.onComplete("ok.mp4 (960×720)", 1200);
+    job1.completePhase("launch", "Launched Chrome 153");
+    job1.onComplete("./ok.mp4 (H.264 90 KB)", 1200);
 
     const job2 = manager.createJobReporter(2, "bad.json");
     job2.startPhase("prepare", "Loading page...");
@@ -332,9 +529,53 @@ describe("ProgressManager", () => {
     job2.onFail("Timed out");
     manager.dispose();
 
-    assert.doesNotMatch(stdout.output, /Launching|Chrome ready/);
-    assert.match(stdout.output, /✓ ok\.mp4 \(960×720\) · 1\.2s total/);
+    assert.doesNotMatch(stdout.output, /Launching|Launched Chrome/);
+    assert.match(stdout.output, /✔ \.\/ok\.mp4 \(H\.264 90 KB\) · 1\.2s/);
     assert.match(stderr.output, /✗ Failed recording bad\.json: Timed out/);
+  });
+
+  it("separates sequential multi-job checklists and adds batch indices", () => {
+    const stdout = createMockStream({ isTTY: false });
+    const manager = new ProgressManager({
+      totalJobs: 2,
+      workerCount: 1,
+      verbosity: "normal",
+      stdout,
+      isTTY: false,
+      useColor: false,
+      tickIntervalMs: 0,
+    });
+
+    const job1 = manager.createJobReporter(1, "a.recording.json");
+    job1.onStart("Loading a.recording.json...");
+    job1.onJobLoaded({
+      label: "a.recording.json",
+      enabledStepsCount: 2,
+      totalStepsCount: 2,
+      estimatedDurationMs: 1000,
+    });
+    job1.onComplete("./a.mp4 (H.264 50 KB)", 1500);
+
+    const job2 = manager.createJobReporter(2, "b.recording.json");
+    job2.onStart("Loading b.recording.json...");
+    job2.onJobLoaded({
+      label: "b.recording.json",
+      enabledStepsCount: 3,
+      totalStepsCount: 4,
+      estimatedDurationMs: 2500,
+    });
+    job2.onComplete("./b.mp4 (H.264 80 KB)", 2800);
+    manager.dispose();
+
+    assert.equal(
+      stdout.output,
+      [
+        "✔ [1/2] Loaded a.recording.json (2 steps, ~1.0s)",
+        "",
+        "✔ [2/2] Loaded b.recording.json (3/4 steps, ~2.5s)",
+        "",
+      ].join("\n")
+    );
   });
 
   it("renders a multi-line concurrent TTY dashboard and reports failed step context", () => {
@@ -376,12 +617,12 @@ describe("ProgressManager", () => {
     assert.match(stdout.output, /\[1\/2\] a\.json/);
     assert.match(stdout.output, /\[2\/2\] b\.json · Recording/);
 
-    job1.onComplete("a.mp4 (960×720)", 2500);
+    job1.onComplete("./a.mp4 (H.264 90 KB)", 2500);
     job2.failPhase();
     job2.onFail('Could not find target element "#missing".');
     manager.dispose();
 
-    assert.match(stdout.output, /\[1\/2\] ✓ a\.mp4 \(960×720\) · 2\.5s total/);
+    assert.match(stdout.output, /✔ \[1\/2\] \.\/a\.mp4 \(H\.264 90 KB\) · 2\.5s/);
     assert.match(
       stderr.output,
       /✗ Failed recording b\.json \(Step 2\/3: Click #missing\): Could not find target element "#missing"\./

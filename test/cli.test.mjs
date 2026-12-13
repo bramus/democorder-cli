@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { buildPageBootstrapScript } from "../dist/cli/bootstrap.js";
 import {
   assertSupportedChromeVersion,
+  formatBrowserLabel,
   MIN_CHROME_MAJOR_VERSION,
   parseChromeMajorVersion,
 } from "../dist/cli/cdp.js";
@@ -44,7 +45,10 @@ describe("democorder remote URL support", () => {
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-test-"));
     server = http.createServer((req, res) => {
       const url = new URL(req.url || "/", "http://127.0.0.1");
-      if (url.pathname === "/raw/coverflow.recording.json") {
+      if (
+        url.pathname === "/raw/coverflow.recording.json" ||
+        url.pathname === "/r/rec-123/superSecretToken/coverflow.recording.json"
+      ) {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(SAMPLE_RECORDING));
         return;
@@ -141,6 +145,7 @@ describe("democorder remote URL support", () => {
       direct.resolvedUrl,
       "https://01839e40-85b0-751f-b738-ab96c6e018a7.codepen.dev/?animations=run&type=embed"
     );
+    assert.equal(direct.urlKind, "codepen-v2");
     assert.equal(direct.sourceUrl, `${baseUrl}/raw/coverflow.recording.json`);
 
     const redirected = await loadRecordingJsonFile(`${baseUrl}/redirect-ok`);
@@ -214,7 +219,7 @@ describe("democorder remote URL support", () => {
         "--dry-run",
         "-o",
         `${tmpDir}${path.sep}`,
-        `${baseUrl}/raw/coverflow.recording.json`,
+        `${baseUrl}/r/rec-123/superSecretToken/coverflow.recording.json`,
         `${baseUrl}/api/recording?id=42`,
         localJson,
       ],
@@ -222,21 +227,25 @@ describe("democorder remote URL support", () => {
     );
 
     assert.match(stdout, /Validating 3 recording source\(s\)/);
-    assert.match(stdout, /coverflow\.mp4/);
-    assert.match(stdout, /scroll-snap-coverflow\.mp4/);
-    assert.match(stdout, /local-demo\.mp4/);
-    assert.match(stdout, /~300ms/);
+    assert.match(
+      stdout,
+      /✔ coverflow\.recording\.json \(1 step, ~300ms\) → 01839e40-85b0-751f-b738-ab96c6e018a7\.codepen\.dev → \.\/coverflow\.mp4/
+    );
+    assert.match(stdout, /\.\/scroll-snap-coverflow\.mp4/);
+    assert.match(stdout, /\.\/local-demo\.mp4/);
+    assert.doesNotMatch(stdout, /superSecretToken/);
+    assert.doesNotMatch(stdout, /Resolves via/);
     assert.match(stdout, /All recording sources are valid/);
   });
 
-  it("outputs the Democorder banner with package version and blank line on startup and --help", async () => {
+  it("outputs the Democorder banner with package version on startup and --help", async () => {
     const pkg = JSON.parse(
       await fsp.readFile(path.resolve(__dirname, "../package.json"), "utf8")
     );
-    const expectedPrefix = `🌸 The Democorder v${pkg.version}\n\n`;
+    const bannerLine = `🌸 The Democorder v${pkg.version}`;
 
     const help = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
-    assert.equal(help.stdout.startsWith(expectedPrefix), true);
+    assert.equal(help.stdout.startsWith(`${bannerLine}\n\n`), true);
     assert.match(help.stdout, /Chrome 153\+/);
     assert.match(help.stdout, /Page\.startScreenRecording/);
     assert.match(help.stdout, /The Democorder Studio direct URLs/);
@@ -249,7 +258,7 @@ describe("democorder remote URL support", () => {
     await fsp.writeFile(localJson, JSON.stringify(SAMPLE_RECORDING), "utf8");
 
     const dry = await execFileAsync(process.execPath, [CLI_BIN, "--dry-run", localJson]);
-    assert.equal(dry.stdout.startsWith(expectedPrefix), true);
+    assert.equal(dry.stdout.startsWith(`\n${bannerLine}\n`), true);
 
     const quiet = await execFileAsync(process.execPath, [
       CLI_BIN,
@@ -257,7 +266,7 @@ describe("democorder remote URL support", () => {
       "--dry-run",
       localJson,
     ]);
-    assert.equal(quiet.stdout.startsWith(expectedPrefix), false);
+    assert.equal(quiet.stdout.includes(bannerLine), false);
 
     // postbuild preserves package metadata in dist/package.json while stripping democorder-lib
     const distPkg = JSON.parse(
@@ -329,6 +338,11 @@ describe("democorder remote URL support", () => {
     assert.equal(parseChromeMajorVersion("HeadlessChrome/153.0.7103.0"), 153);
     assert.equal(parseChromeMajorVersion("Chromium/152.0.7000.0"), 152);
     assert.equal(parseChromeMajorVersion("unknown"), null);
+
+    assert.equal(formatBrowserLabel("Chrome/161.0.8216.0"), "Chrome 161");
+    assert.equal(formatBrowserLabel("HeadlessChrome/153.0.7103.0"), "Chrome 153");
+    assert.equal(formatBrowserLabel("Chromium/154.0.0.0"), "Chromium 154");
+    assert.equal(formatBrowserLabel(undefined), "Chrome");
 
     assert.doesNotThrow(() => assertSupportedChromeVersion("Chrome/153.0.0.0"));
     assert.doesNotThrow(() => assertSupportedChromeVersion("HeadlessChrome/161.0.8216.0"));

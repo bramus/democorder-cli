@@ -18,8 +18,11 @@ export function makeEven(n: number): number {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  return `${(kb / 1024).toFixed(2)} MB`;
+  if (kb < 10) return `${kb.toFixed(1)} KB`;
+  const roundedKb = Math.round(kb);
+  if (roundedKb < 1024) return `${roundedKb} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(mb < 10 ? 2 : 1)} MB`;
 }
 
 export function findFfmpeg(explicitPath?: string | null): string {
@@ -67,6 +70,7 @@ async function runFfmpegEncode(opts: {
   totalFrames: number;
   codec: "h264" | "av1";
   label: string;
+  errorLabel?: string;
   onProgress?: (info: EncodeProgressInfo) => void;
 }): Promise<void> {
   const ffmpeg = spawn(opts.ffmpegBin, opts.ffmpegArgs, {
@@ -122,12 +126,13 @@ async function runFfmpegEncode(opts: {
 
   emitProgress();
 
+  const errLabel = opts.errorLabel ?? opts.label;
   try {
     const { code: ffmpegExit, signal: ffmpegSignal } = await ffmpegExitPromise;
     progressParser.flush();
     if (ffmpegExit !== 0) {
       const status = ffmpegSignal ? `signal ${ffmpegSignal}` : `exit ${ffmpegExit}`;
-      throw new Error(`ffmpeg ${opts.label} encode failed (${status}):\n${ffmpegStderr}`);
+      throw new Error(`ffmpeg ${errLabel} encode failed (${status}):\n${ffmpegStderr}`);
     }
   } catch (err) {
     if (ffmpeg.exitCode === null) {
@@ -139,7 +144,7 @@ async function runFfmpegEncode(opts: {
     const msg = (err as Error).message;
     const stderrSuffix =
       ffmpegStderr && !msg.includes(ffmpegStderr) ? `\n${ffmpegStderr}` : "";
-    throw new Error(`ffmpeg ${opts.label} encode failed: ${msg}${stderrSuffix}`);
+    throw new Error(`ffmpeg ${errLabel} encode failed: ${msg}${stderrSuffix}`);
   }
 }
 
@@ -229,6 +234,12 @@ export async function extractFramesFromVideo(
   return entries.filter((name) => name.endsWith(".png")).length;
 }
 
+export interface EncodeStageCompleteInfo {
+  label: string;
+  outputPath: string;
+  sizeBytes: number;
+}
+
 export interface EncodeMediaOptions {
   ffmpegBin: string;
   av1Encoder: Av1Encoder;
@@ -247,7 +258,10 @@ export interface EncodeMediaOptions {
   posterPath: string;
   onStageStart?: (stage: "encodeH264" | "encodeAv1" | "poster", message: string) => void;
   onEncodeProgress?: (info: EncodeProgressInfo) => void;
-  onStageComplete?: (stage: "encodeH264" | "encodeAv1" | "poster", summary: string) => void;
+  onStageComplete?: (
+    stage: "encodeH264" | "encodeAv1" | "poster",
+    info: EncodeStageCompleteInfo
+  ) => void;
 }
 
 export interface EncodeMediaResult {
@@ -323,7 +337,7 @@ export async function encodeMediaOutputs(
   ];
 
   const totalFrames = Math.max(1, opts.totalFrames);
-  opts.onStageStart?.("encodeH264", `Encoding H.264 (${totalFrames} frames)...`);
+  opts.onStageStart?.("encodeH264", "Encoding H.264...");
 
   await runFfmpegEncode({
     ffmpegBin: opts.ffmpegBin,
@@ -337,12 +351,15 @@ export async function encodeMediaOutputs(
   await fsp.mkdir(path.dirname(opts.mp4Path), { recursive: true });
   await fsp.copyFile(tmpMp4Path, opts.mp4Path);
   const mp4Size = (await fsp.stat(opts.mp4Path)).size;
-  opts.onStageComplete?.("encodeH264", `Encoded H.264 · ${formatBytes(mp4Size)}`);
+  opts.onStageComplete?.("encodeH264", {
+    label: "Encoded H.264",
+    outputPath: opts.mp4Path,
+    sizeBytes: mp4Size,
+  });
 
   let av1Size: number | null = null;
   if (opts.encodeAv1 && opts.av1Encoder) {
-    const av1Label = `AV1 (${opts.av1Encoder})`;
-    opts.onStageStart?.("encodeAv1", `Encoding AV1 (${opts.av1Encoder}, ${totalFrames} frames)...`);
+    opts.onStageStart?.("encodeAv1", "Encoding AV1...");
     const tmpAv1Path = path.join(opts.tmpDir, "output-av1.mp4");
     const av1Args =
       opts.av1Encoder === "libsvtav1"
@@ -392,24 +409,33 @@ export async function encodeMediaOutputs(
       ffmpegArgs: av1Args,
       totalFrames,
       codec: "av1",
-      label: av1Label,
+      label: "AV1",
+      errorLabel: `AV1 (${opts.av1Encoder})`,
       onProgress: opts.onEncodeProgress,
     });
     await fsp.copyFile(tmpAv1Path, opts.av1Path);
     av1Size = (await fsp.stat(opts.av1Path)).size;
-    opts.onStageComplete?.("encodeAv1", `Encoded ${av1Label} · ${formatBytes(av1Size)}`);
+    opts.onStageComplete?.("encodeAv1", {
+      label: "Encoded AV1",
+      outputPath: opts.av1Path,
+      sizeBytes: av1Size,
+    });
   }
 
   let posterSize: number | null = null;
   if (opts.generatePoster && opts.posterSourceBuf) {
-    opts.onStageStart?.("poster", "Generating AVIF poster...");
+    opts.onStageStart?.("poster", "Saving poster...");
     const avifBuf = await sharp(opts.posterSourceBuf)
       .resize(opts.outputWidth, opts.outputHeight, { kernel: sharp.kernel.lanczos3 })
       .avif({ quality: 45, effort: 8, chromaSubsampling: "4:2:0" })
       .toBuffer();
     await fsp.writeFile(opts.posterPath, avifBuf);
     posterSize = avifBuf.byteLength;
-    opts.onStageComplete?.("poster", `Generated AVIF poster · ${formatBytes(posterSize)}`);
+    opts.onStageComplete?.("poster", {
+      label: "Saved poster",
+      outputPath: opts.posterPath,
+      sizeBytes: posterSize,
+    });
   }
 
   return { mp4Size, av1Size, posterSize };

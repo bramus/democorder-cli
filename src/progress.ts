@@ -4,16 +4,19 @@
  * live status lines) as well as clean plain-text milestones for non-TTY/CI.
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import {
   ACTION_CATALOG,
   canonicalizeAction,
-  formatDuration,
   summarizeStep,
   type RecordingStep,
+  type SourceUrlKind,
 } from "democorder-lib";
 
 export type ProgressPhase =
   | "load"
+  | "resolve"
   | "launch"
   | "prepare"
   | "record"
@@ -24,21 +27,31 @@ export type ProgressPhase =
 
 export type ProgressVerbosity = "quiet" | "normal" | "verbose";
 
-export interface JobReadyInfo {
+export interface JobLoadedInfo {
   label: string;
   name?: string;
-  resolvedUrl: string;
-  urlNote?: string;
-  viewportWidth: number;
-  viewportHeight: number;
-  outputWidth: number;
-  outputHeight: number;
-  fps: number;
-  dpr: number;
   enabledStepsCount: number;
   totalStepsCount: number;
   estimatedDurationMs: number;
-  outPath: string;
+}
+
+export interface CompletePhaseTarget {
+  text: string;
+  style?: "file" | "plain";
+  labelWidth?: number;
+  targetWidth?: number;
+  gap?: number;
+}
+
+export interface CompletePhaseOptions {
+  /** Optional highlighted inline token (e.g. filename) placed after `summary`. */
+  highlight?: string;
+  /** Optional `→ <target>` column placed after `summary`. */
+  target?: CompletePhaseTarget;
+  /** Optional muted trailing detail (e.g. `(412 KB)` or `via Page.startScreenRecording`). */
+  detail?: string;
+  /** Only print a permanent line in `--verbose` mode (still clears the live spinner). */
+  verboseOnly?: boolean;
 }
 
 export interface StepProgressInfo {
@@ -67,14 +80,18 @@ export interface EncodeProgressInfo {
 export interface JobProgressReporter {
   onStart(detail: string): void;
   onLoadUpdate(detail: string): void;
-  onJobReady(info: JobReadyInfo): void;
+  onJobLoaded(info: JobLoadedInfo): void;
   startPhase(phase: ProgressPhase, message: string): void;
   updatePhase(
     phase: ProgressPhase,
     message: string,
     options?: { progress?: number | null }
   ): void;
-  completePhase(phase: ProgressPhase, summary: string): void;
+  completePhase(
+    phase: ProgressPhase,
+    summary: string,
+    options?: CompletePhaseOptions
+  ): void;
   failPhase(detail?: string): void;
   onStepStart(step: StepProgressInfo): void;
   onRecordingTick(recordingElapsedMs: number, rawFrames: number): void;
@@ -142,6 +159,142 @@ export function formatElapsed(ms: number): string {
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
   return `${hrs}h ${String(remMins).padStart(2, "0")}m`;
+}
+
+/**
+ * Formats an estimated recording duration concisely (e.g. `300ms`, `4.0s`, `12.5s`).
+ */
+export function formatEstimate(ms: number): string {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  return formatElapsed(safeMs);
+}
+
+function resolveExistingAncestors(target: string): string {
+  const abs = path.resolve(target);
+  const missing: string[] = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return missing.length > 0 ? path.join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      missing.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Formats a recording source (local path or remote URL) into a compact,
+ * sanitized display label without leaking query parameters or share tokens.
+ */
+export function formatSourceLabel(
+  source: string,
+  isRemote: boolean,
+  cwd = process.cwd()
+): string {
+  if (isRemote) {
+    try {
+      const parsed = new URL(source);
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      if (segments.length > 0) {
+        let last = segments[segments.length - 1];
+        try {
+          last = decodeURIComponent(last);
+        } catch {
+          // Keep undecoded segment if malformed
+        }
+        const baseName = last.split(/[/\\]/).pop() ?? "";
+        if (/\.json$/i.test(baseName)) {
+          return sanitizeTerminalText(baseName);
+        }
+      }
+      const pathPart =
+        parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+      return sanitizeTerminalText(`${parsed.host}${pathPart}`);
+    } catch {
+      return sanitizeTerminalText(source);
+    }
+  }
+
+  const rel = path.relative(
+    resolveExistingAncestors(cwd),
+    resolveExistingAncestors(source)
+  );
+  if (rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+    return sanitizeTerminalText(rel);
+  }
+  return sanitizeTerminalText(path.basename(source) || source);
+}
+
+/**
+ * Formats an output file or directory path for CLI display, prefixing paths
+ * inside `cwd` with `./` (e.g. `./coverflow.mp4`).
+ */
+export function formatDisplayPath(filePath: string, cwd = process.cwd()): string {
+  const rel = path.relative(
+    resolveExistingAncestors(cwd),
+    resolveExistingAncestors(filePath)
+  );
+  if (!rel) {
+    return `./${path.basename(filePath)}`;
+  }
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return rel.length < filePath.length ? rel : filePath;
+  }
+  return `./${rel}`;
+}
+
+/**
+ * Formats a resolved target URL into a compact label and display string
+ * (e.g. `CodePen 2.0` and `8f3a9c.codepen.dev`).
+ */
+export function formatResolvedTarget(
+  resolvedUrl: string,
+  kind: SourceUrlKind
+): { label: string; display: string } {
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(resolvedUrl);
+  } catch {
+    parsed = null;
+  }
+
+  if (kind === "codepen-v2" || kind === "codepen-dev") {
+    return {
+      label: "CodePen 2.0",
+      display: parsed ? parsed.hostname : resolvedUrl,
+    };
+  }
+
+  if (kind === "codepen-v1") {
+    const pathPart =
+      parsed && parsed.pathname !== "/"
+        ? parsed.pathname.replace(/\/+$/, "")
+        : "";
+    return {
+      label: "CodePen 1.0",
+      display: parsed ? `${parsed.host}${pathPart}` : resolvedUrl,
+    };
+  }
+
+  if (parsed) {
+    const pathPart = parsed.pathname === "/" ? "" : parsed.pathname;
+    const base = `${parsed.host}${pathPart}`;
+    const withSearch = parsed.search ? `${base}${parsed.search}` : base;
+    const display =
+      withSearch.length <= 64
+        ? withSearch
+        : base.length <= 64
+          ? `${base}?…`
+          : `${base.slice(0, 63)}…`;
+    return { label: "URL", display };
+  }
+
+  return { label: "URL", display: resolvedUrl };
 }
 
 /**
@@ -303,25 +456,35 @@ export function createFfmpegProgressParser(
   };
 }
 
-interface ColorPalette {
+export interface ColorPalette {
   cyan: (s: string) => string;
   green: (s: string) => string;
+  yellow: (s: string) => string;
   red: (s: string) => string;
   dim: (s: string) => string;
   bold: (s: string) => string;
+  done: (s: string) => string;
 }
 
-function createPalette(enabled: boolean): ColorPalette {
+export function shouldUseColor(stream: OutputStreamLike = process.stdout): boolean {
+  const termDumb = process.env.TERM === "dumb";
+  const isTTY = Boolean(stream.isTTY) && !termDumb;
+  return isTTY && !("NO_COLOR" in process.env);
+}
+
+export function createPalette(enabled: boolean): ColorPalette {
   if (!enabled) {
     const id = (s: string) => s;
-    return { cyan: id, green: id, red: id, dim: id, bold: id };
+    return { cyan: id, green: id, yellow: id, red: id, dim: id, bold: id, done: id };
   }
   return {
     cyan: (s) => `\x1b[36m${s}\x1b[0m`,
     green: (s) => `\x1b[32m${s}\x1b[0m`,
+    yellow: (s) => `\x1b[33m${s}\x1b[0m`,
     red: (s) => `\x1b[31m${s}\x1b[0m`,
     dim: (s) => `\x1b[2m${s}\x1b[0m`,
     bold: (s) => `\x1b[1m${s}\x1b[0m`,
+    done: (s) => `\x1b[1;33m${s}\x1b[0m`,
   };
 }
 
@@ -455,7 +618,9 @@ export class ProgressManager {
 
     if (this.multiLiveMode && this.totalJobs > 1) {
       this.writeLine(
-        `\n${this.palette.cyan("▶")} Recording ${this.totalJobs} demos ${this.palette.dim(`(concurrency: ${this.workerCount})`)}...`
+        this.palette.dim(
+          `Recording ${this.totalJobs} demos (concurrency: ${this.workerCount})...`
+        )
       );
     }
 
@@ -540,8 +705,8 @@ export class ProgressManager {
     const nowMs = this.now();
     const elapsed = formatElapsed(nowMs - slot.phaseStartedAt);
     const prefix = compact
-      ? `  ${spinner} ${this.palette.dim(`[${slot.jobIndex}/${this.totalJobs}]`)} ${this.palette.bold(sanitizeTerminalText(slot.label))} ${this.palette.dim("·")} `
-      : `  ${spinner} `;
+      ? `${spinner} ${this.palette.dim(`[${slot.jobIndex}/${this.totalJobs}]`)} ${this.palette.bold(sanitizeTerminalText(slot.label))} ${this.palette.dim("·")} `
+      : `${spinner} `;
     const barWidth = compact ? 10 : 16;
 
     let body: string;
@@ -565,7 +730,7 @@ export class ProgressManager {
       const recElapsed = formatElapsed(liveRecElapsed);
       const estPart =
         slot.step.totalEstimatedMs > 0
-          ? ` / ~${formatDuration(slot.step.totalEstimatedMs)}`
+          ? ` / ~${formatEstimate(slot.step.totalEstimatedMs)}`
           : "";
       const rawPart = !compact && slot.rawFrames > 0 ? ` · ${slot.rawFrames} raw` : "";
       body = `Recording ${bar}${stepCount} ${this.palette.dim("·")} ${stepDesc} ${this.palette.dim(`(${recElapsed}${estPart}${rawPart})`)}`;
@@ -672,13 +837,71 @@ export class ProgressManager {
 
     let lastNonTtyEncodeBucket = 0;
 
+    const formatCompletedBody = (
+      summary: string,
+      options?: CompletePhaseOptions
+    ): { styled: string; plain: string } => {
+      const safeSummary = sanitizeTerminalText(summary);
+      const safeHighlight = options?.highlight
+        ? sanitizeTerminalText(options.highlight)
+        : "";
+      const safeDetail = options?.detail ? sanitizeTerminalText(options.detail) : "";
+      const target = options?.target;
+
+      if (target) {
+        const safeTarget = sanitizeTerminalText(target.text);
+        const gapStr = " ".repeat(Math.max(1, target.gap ?? 1));
+        const paddedLabel =
+          target.labelWidth && target.labelWidth > safeSummary.length
+            ? safeSummary.padEnd(target.labelWidth)
+            : safeSummary;
+        const styledTarget =
+          target.style === "file" ? this.palette.cyan(safeTarget) : safeTarget;
+        const targetPad =
+          safeDetail && target.targetWidth && target.targetWidth > safeTarget.length
+            ? " ".repeat(target.targetWidth - safeTarget.length)
+            : "";
+        const styledDetail = safeDetail
+          ? `${targetPad}${gapStr}${this.palette.dim(safeDetail)}`
+          : "";
+        const plainDetail = safeDetail ? ` ${safeDetail}` : "";
+        return {
+          styled: `${paddedLabel}${gapStr}${this.palette.dim("→")} ${styledTarget}${styledDetail}`,
+          plain: `${safeSummary} → ${safeTarget}${plainDetail}`,
+        };
+      }
+
+      const styledParts = [safeSummary];
+      const plainParts = [safeSummary];
+      if (safeHighlight) {
+        styledParts.push(this.palette.cyan(safeHighlight));
+        plainParts.push(safeHighlight);
+      }
+      if (safeDetail) {
+        styledParts.push(this.palette.dim(safeDetail));
+        plainParts.push(safeDetail);
+      }
+      return {
+        styled: styledParts.join(" "),
+        plain: plainParts.join(" "),
+      };
+    };
+
     return {
       onStart: (detail) => {
         const safeDetail = sanitizeTerminalText(detail);
+        if (
+          this.verbosity !== "quiet" &&
+          this.workerCount === 1 &&
+          this.totalJobs > 1 &&
+          jobIndex > 1
+        ) {
+          this.printPermanent("");
+        }
         setLiveSlot("load", safeDetail, null, true);
         if (this.verbosity === "quiet") return;
         if (!this.singleLiveMode && !this.multiLiveMode && this.verbosity === "verbose") {
-          this.printPermanent(`  ${nonTtyPrefix}• ${safeDetail}`);
+          this.printPermanent(`${nonTtyPrefix}• ${safeDetail}`);
         }
       },
 
@@ -687,47 +910,49 @@ export class ProgressManager {
         setLiveSlot("load", safeDetail, null, false);
         if (this.verbosity === "quiet") return;
         if (!this.singleLiveMode && !this.multiLiveMode && this.verbosity === "verbose") {
-          this.printPermanent(`  ${nonTtyPrefix}• ${safeDetail}`);
+          this.printPermanent(`${nonTtyPrefix}• ${safeDetail}`);
         }
       },
 
-      onJobReady: (info) => {
+      onJobLoaded: (info) => {
         const displayLabel = sanitizeTerminalText(info.label);
         const displayName = info.name ? sanitizeTerminalText(info.name) : "";
-        const namePart =
-          displayName && !displayLabel.toLowerCase().includes(displayName.toLowerCase())
-            ? ` — ${displayName}`
-            : "";
-        const stepWord = info.enabledStepsCount === 1 ? "step" : "steps";
+        const stepWord =
+          info.enabledStepsCount === 1 && info.totalStepsCount === 1
+            ? "step"
+            : "steps";
         const stepPart =
           info.enabledStepsCount === info.totalStepsCount
             ? `${info.enabledStepsCount} ${stepWord}`
             : `${info.enabledStepsCount}/${info.totalStepsCount} ${stepWord}`;
         const estPart =
           info.estimatedDurationMs > 0
-            ? `, ~${formatDuration(info.estimatedDurationMs)}`
+            ? `, ~${formatEstimate(info.estimatedDurationMs)}`
             : "";
-        const safeUrl = sanitizeTerminalText(info.resolvedUrl);
-        const safeNote = info.urlNote ? sanitizeTerminalText(info.urlNote) : "";
+
+        slot.label = this.multiLiveMode ? displayName || displayLabel : displayLabel;
 
         if (this.multiLiveMode) {
           // Compact multi-worker TTY dashboard keeps one live line per job.
-          slot.label = displayName || displayLabel;
           this.renderLiveBlock();
           return;
         }
 
-        // Clear the pre-load spinner line cleanly before printing the job header
         removeLiveSlot();
 
         if (this.verbosity === "quiet") return;
 
         const batchTag =
-          this.totalJobs > 1 ? this.palette.dim(`[${jobIndex}/${this.totalJobs}] `) : "";
-        const header = `\n${this.palette.cyan("▶")} ${batchTag}Recording ${this.palette.bold(displayLabel)}${namePart} ${this.palette.dim(`(${info.viewportWidth}×${info.viewportHeight} @ ${info.fps}fps, DPR ${info.dpr}, ${stepPart}${estPart})`)}`;
-        const urlLine = `  ${this.palette.dim("URL:")} ${safeUrl}${safeNote ? ` ${this.palette.dim(`(${safeNote})`)}` : ""}`;
-        this.printPermanent(header);
-        this.printPermanent(urlLine);
+          this.totalJobs > 1 && this.workerCount === 1
+            ? `${this.palette.dim(`[${jobIndex}/${this.totalJobs}]`)} `
+            : "";
+        const line = `${nonTtyPrefix}${this.palette.green("✔")} ${batchTag}Loaded ${this.palette.cyan(displayLabel)} ${this.palette.dim(`(${stepPart}${estPart})`)}`;
+        this.printPermanent(line);
+        if (this.verbosity === "verbose" && displayName) {
+          this.printPermanent(
+            `  ${nonTtyPrefix}${this.palette.dim(`· Name: ${displayName}`)}`
+          );
+        }
       },
 
       startPhase: (phase, message) => {
@@ -735,8 +960,8 @@ export class ProgressManager {
         const safeMsg = sanitizeTerminalText(message);
         setLiveSlot(phase, safeMsg, null, true);
         if (this.verbosity === "quiet") return;
-        if (!this.singleLiveMode && !this.multiLiveMode) {
-          this.printPermanent(`  ${nonTtyPrefix}• ${safeMsg}`);
+        if (!this.singleLiveMode && !this.multiLiveMode && this.verbosity === "verbose") {
+          this.printPermanent(`${nonTtyPrefix}• ${safeMsg}`);
         }
       },
 
@@ -747,33 +972,37 @@ export class ProgressManager {
         setLiveSlot(phase, safeMsg, progress, !samePhase);
         if (this.verbosity === "quiet") return;
         if (!this.singleLiveMode && !this.multiLiveMode && this.verbosity === "verbose") {
-          this.printPermanent(`  ${nonTtyPrefix}• ${safeMsg}`);
+          this.printPermanent(`${nonTtyPrefix}• ${safeMsg}`);
         }
       },
 
-      completePhase: (phase, summary) => {
+      completePhase: (phase, summary, options) => {
+        const hadMatchingPhase = slot.phase === phase;
         const elapsed = formatElapsed(this.now() - slot.phaseStartedAt);
-        const safeSummary = sanitizeTerminalText(summary);
+        const { styled, plain } = formatCompletedBody(summary, options);
 
         if (this.multiLiveMode) {
           // In compact multi-worker live mode, keep going without printing per-phase lines
-          if (slot.phase === phase) {
-            slot.message = safeSummary;
+          if (hadMatchingPhase) {
+            slot.message = plain;
             slot.progress = null;
           }
           return;
         }
 
-        if (slot.phase === phase) {
+        if (hadMatchingPhase) {
           removeLiveSlot();
         }
 
         if (this.verbosity === "quiet") return;
+        if (options?.verboseOnly && this.verbosity !== "verbose") return;
 
-        const showElapsed = phase !== "record"; // record summary already includes duration
-        const suffix = showElapsed ? ` ${this.palette.dim(`(${elapsed})`)}` : "";
+        const suffix =
+          this.verbosity === "verbose" && hadMatchingPhase
+            ? ` ${this.palette.dim(`· ${elapsed}`)}`
+            : "";
         this.printPermanent(
-          `  ${nonTtyPrefix}${this.palette.green("✓")} ${safeSummary}${suffix}`
+          `${nonTtyPrefix}${this.palette.green("✔")} ${styled}${suffix}`
         );
       },
 
@@ -796,7 +1025,7 @@ export class ProgressManager {
         removeLiveSlot();
         if (this.verbosity === "quiet" || !hadPhase) return;
         this.printPermanent(
-          `  ${nonTtyPrefix}${this.palette.red("✗")} ${what} ${this.palette.dim(`(${elapsed})`)}`,
+          `${nonTtyPrefix}${this.palette.red("✗")} ${what} ${this.palette.dim(`(${elapsed})`)}`,
           "stderr"
         );
       },
@@ -817,7 +1046,7 @@ export class ProgressManager {
           this.ensureTimer();
           this.renderLiveBlock();
         } else if (this.verbosity === "verbose") {
-          this.printPermanent(`    ${nonTtyPrefix}· [${step.index}/${step.total}] ${formatStepDisplay(step)}`);
+          this.printPermanent(`  ${nonTtyPrefix}· [${step.index}/${step.total}] ${formatStepDisplay(step)}`);
         }
       },
 
@@ -833,7 +1062,7 @@ export class ProgressManager {
         if (this.verbosity !== "verbose") return;
         if (this.singleLiveMode) {
           this.printPermanent(
-            `    ${this.palette.dim(`· [${step.index}/${step.total}] ${formatStepDisplay(step)} (${formatElapsed(actualDurationMs)})`)}`
+            `  ${this.palette.dim(`· [${step.index}/${step.total}] ${formatStepDisplay(step)} (${formatElapsed(actualDurationMs)})`)}`
           );
         }
       },
@@ -854,7 +1083,7 @@ export class ProgressManager {
             lastNonTtyEncodeBucket = bucket;
             const speedStr = info.speed ? `, ${info.speed}` : "";
             this.printPermanent(
-              `    ${nonTtyPrefix}· ${info.encoderLabel}: ${bucket * 25}% (${info.encodedFrames}/${info.totalFrames}f${speedStr})`
+              `  ${nonTtyPrefix}· ${info.encoderLabel}: ${bucket * 25}% (${info.encodedFrames}/${info.totalFrames}f${speedStr})`
             );
           }
         }
@@ -863,7 +1092,7 @@ export class ProgressManager {
       onInfo: (detail) => {
         if (this.verbosity !== "verbose") return;
         this.printPermanent(
-          `    ${nonTtyPrefix}${this.palette.dim(`· ${sanitizeTerminalText(detail)}`)}`
+          `  ${nonTtyPrefix}${this.palette.dim(`· ${sanitizeTerminalText(detail)}`)}`
         );
       },
 
@@ -871,13 +1100,33 @@ export class ProgressManager {
         removeLiveSlot();
         const safeSummary = sanitizeTerminalText(summary);
         const totalStr = formatElapsed(totalElapsedMs);
-        const batchTag =
-          this.workerCount > 1 && this.totalJobs > 1
-            ? `${this.palette.dim(`[${jobIndex}/${this.totalJobs}]`)} `
-            : "";
-        this.printPermanent(
-          `  ${batchTag}${this.palette.green("✓")} ${safeSummary} ${this.palette.dim(`· ${totalStr} total`)}`
-        );
+
+        if (this.verbosity === "quiet") {
+          this.printPermanent(
+            `${this.palette.green("✔")} ${safeSummary} ${this.palette.dim(`· ${totalStr}`)}`
+          );
+          return;
+        }
+
+        if (this.workerCount > 1) {
+          const batchTag =
+            this.totalJobs > 1
+              ? `${this.palette.dim(`[${jobIndex}/${this.totalJobs}]`)} `
+              : "";
+          this.printPermanent(
+            `${this.palette.green("✔")} ${batchTag}${safeSummary} ${this.palette.dim(`· ${totalStr}`)}`
+          );
+          return;
+        }
+
+        if (this.totalJobs === 1) {
+          this.printPermanent(`\n${this.palette.done(`Done in ${totalStr}`)}`);
+          return;
+        }
+
+        if (this.verbosity === "verbose") {
+          this.printPermanent(`  ${this.palette.dim(`· Finished in ${totalStr}`)}`);
+        }
       },
 
       onFail: (errorMessage) => {
@@ -888,7 +1137,7 @@ export class ProgressManager {
             ? ` (${slot.lastStepDisplay})`
             : "";
         this.printPermanent(
-          `  ${this.palette.red("✗")} Failed recording ${safeLabel}${context}: ${safeErr}`,
+          `${this.palette.red("✗")} Failed recording ${slot.label || safeLabel}${context}: ${safeErr}`,
           "stderr"
         );
       },
@@ -927,7 +1176,7 @@ export function createNoopJobProgressReporter(): JobProgressReporter {
   return {
     onStart: noop,
     onLoadUpdate: noop,
-    onJobReady: noop,
+    onJobLoaded: noop,
     startPhase: noop,
     updatePhase: noop,
     completePhase: noop,
