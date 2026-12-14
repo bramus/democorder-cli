@@ -6,20 +6,26 @@ import {
   assertValidRecordingConfig,
   buildBaseSelectEnforcementCss,
   canonicalizeAction,
+  computePreferenceNotificationTiming,
   convertSourceUrl,
   DEFAULT_DPR,
   DEFAULT_FPS,
   DEFAULT_HEIGHT,
   DEFAULT_WIDTH,
   EASINGS,
+  emulatedPreferencesToMediaFeatures,
   estimateStepDurationMs,
   estimateTotalDurationMs,
   extractRecordingStemFromUrl,
+  formatPreferenceNotificationText,
+  getInitialEmulatedPreferences,
+  getPreferenceStepDurationMs,
   hasHeadInjection,
   HEAD_INJECTION_ATTR,
   HEAD_INJECTION_PROMISE_KEY,
   injectHeadCodeIntoHtml,
   isFocusedElementSelector,
+  isPreferenceAction,
   isRemoteRecordingUrl,
   isStepEnabled,
   MAX_IMPORT_BYTES,
@@ -31,6 +37,8 @@ import {
   parseModifiers,
   parsePercent,
   parseScrollTarget,
+  PREFERENCE_SPECS,
+  resolvePreferenceValue,
   stripUnsafeKeys,
   suggestExportFilename,
   validateChromeFlags,
@@ -39,7 +47,9 @@ import {
   type EasingName,
   type HeadInjectionConfig,
   type HeadInjectionExecutionResult,
+  type MediaFeatureName,
   type PointerType,
+  type PreferenceStep,
   type RecordingConfig,
   type SourceUrlKind,
   type Waypoint,
@@ -723,9 +733,7 @@ export async function recordJob(
       : DEFAULT_DPR;
   const outputWidth = makeEven(Math.round(viewportWidth * dpr));
   const outputHeight = makeEven(Math.round(viewportHeight * dpr));
-  const colorScheme = config.colorScheme === "dark" ? "dark" : "light";
-  const reducedMotion =
-    config.reducedMotion === "reduce" ? "reduce" : "no-preference";
+  const initialPreferences = getInitialEmulatedPreferences(config);
   const showKeysDefault = Boolean(config.showKeys);
 
   const cursorCfg =
@@ -806,12 +814,17 @@ export async function recordJob(
     };
     await applyAnimationPlaybackRate();
 
-    await send("Emulation.setEmulatedMedia", {
-      features: [
-        { name: "prefers-color-scheme", value: colorScheme },
-        { name: "prefers-reduced-motion", value: reducedMotion },
-      ],
-    });
+    const emulatedMedia: Record<MediaFeatureName, string> =
+      emulatedPreferencesToMediaFeatures(initialPreferences);
+    const applyEmulatedMedia = async () => {
+      await send("Emulation.setEmulatedMedia", {
+        features: Object.entries(emulatedMedia).map(([name, value]) => ({
+          name,
+          value,
+        })),
+      });
+    };
+    await applyEmulatedMedia();
     await send("Emulation.setDeviceMetricsOverride", {
       width: viewportWidth,
       height: viewportHeight,
@@ -2440,16 +2453,30 @@ export async function recordJob(
           await setPointerState(prevPointer);
         }
         await sleepDemo(s.releaseDuration ?? 180);
-      } else if (action === "setColorScheme") {
-        const s = rawStep as Extract<typeof rawStep, { action: "setColorScheme" }>;
-        const value = s.value === "dark" ? "dark" : "light";
-        await send("Emulation.setEmulatedMedia", {
-          features: [
-            { name: "prefers-color-scheme", value },
-            { name: "prefers-reduced-motion", value: reducedMotion },
-          ],
-        });
-        await sleepDemo(s.duration ?? 400);
+      } else if (isPreferenceAction(action)) {
+        const s = rawStep as PreferenceStep;
+        const spec = PREFERENCE_SPECS[action];
+        const value = resolvePreferenceValue(action, s.value);
+        emulatedMedia[spec.feature] = value;
+        await applyEmulatedMedia();
+
+        const holdMs = getPreferenceStepDurationMs(s);
+        if (s.showNotification && holdMs > 0) {
+          const text = formatPreferenceNotificationText(action, value);
+          const { visibleMs, exitMs } = computePreferenceNotificationTiming(holdMs);
+          await evalVal(
+            `window.__recordHelpers.setPreferenceNotification(${JSON.stringify(text)})`
+          );
+          if (visibleMs > 0) {
+            await sleepDemo(visibleMs);
+          }
+          await evalVal("window.__recordHelpers.setPreferenceNotification(null)");
+          if (exitMs > 0) {
+            await sleepDemo(exitMs);
+          }
+        } else if (holdMs > 0) {
+          await sleepDemo(holdMs);
+        }
       } else if (action === "eval") {
         const s = rawStep as Extract<typeof rawStep, { action: "eval" }>;
         if (typeof s.expression !== "string") {

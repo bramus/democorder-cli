@@ -1,6 +1,11 @@
 import {
   buildOverlayScrollbarControllerSource,
+  buildPreferenceNotificationCss,
   CURSOR_SHAPES,
+  PREFERENCE_NOTIFICATION_HUD_ID,
+  PREFERENCE_NOTIFICATION_TITLE,
+  PREFERENCE_NOTIFICATION_TITLE_ATTR,
+  PREFERENCE_NOTIFICATION_VALUE_ATTR,
   type PointerType,
 } from "democorder-lib";
 
@@ -47,6 +52,11 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
   const scrollbarControllerSource = showScrollbars
     ? buildOverlayScrollbarControllerSource()
     : "";
+  const prefHudCss = buildPreferenceNotificationCss(`#${PREFERENCE_NOTIFICATION_HUD_ID}`, {
+    position: "fixed",
+    important: true,
+    respectReducedMotion: false,
+  });
 
   return `(() => {
     const SHOW_SCROLLBAR = ${JSON.stringify(showScrollbars)};
@@ -71,6 +81,11 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     const INITIAL_CURSOR = ${JSON.stringify(opts.initialCursor)};
     const HIDE_CSS = ${JSON.stringify(hideCss)};
     const BASE_SELECT_CSS = ${JSON.stringify(opts.baseSelectCss || "")};
+    const PREF_HUD_CSS = ${JSON.stringify(prefHudCss)};
+    const PREF_HUD_ID = ${JSON.stringify(PREFERENCE_NOTIFICATION_HUD_ID)};
+    const PREF_HUD_TITLE = ${JSON.stringify(PREFERENCE_NOTIFICATION_TITLE)};
+    const PREF_HUD_TITLE_ATTR = ${JSON.stringify(PREFERENCE_NOTIFICATION_TITLE_ATTR)};
+    const PREF_HUD_VALUE_ATTR = ${JSON.stringify(PREFERENCE_NOTIFICATION_VALUE_ATTR)};
     const INTERCEPT_ALERT = ${JSON.stringify(Boolean(opts.interceptAlert))};
     const ALERT_ORIGIN = ${JSON.stringify(opts.alertOrigin || "chrome.dev")};
     const SVG_NS = "http://www.w3.org/2000/svg";
@@ -125,6 +140,9 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
     let cursorSvgWrap = null;
     let ringEl = null;
     let keyHudEl = null;
+    let prefHudEl = null;
+    let prefHudTitleEl = null;
+    let prefHudValueEl = null;
     let heartbeatEl = null;
     let heartbeatTick = false;
     let promoting = false;
@@ -248,6 +266,7 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         styleEl.textContent = [
           HIDE_CSS,
           BASE_SELECT_CSS,
+          PREF_HUD_CSS,
           "#__record_overlay {",
           "  all: initial !important;",
           "  position: fixed !important;",
@@ -405,6 +424,23 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         keyHudEl.id = "__record_key_hud";
         keyHudEl.setAttribute("aria-hidden", "true");
         overlayEl.appendChild(keyHudEl);
+      }
+
+      if (!prefHudEl || !prefHudEl.isConnected) {
+        prefHudEl = document.createElement("div");
+        prefHudEl.id = PREF_HUD_ID;
+        prefHudEl.setAttribute("aria-hidden", "true");
+        prefHudEl.dataset.visible = "false";
+
+        prefHudTitleEl = document.createElement("div");
+        prefHudTitleEl.setAttribute(PREF_HUD_TITLE_ATTR, "");
+        prefHudTitleEl.textContent = PREF_HUD_TITLE;
+
+        prefHudValueEl = document.createElement("div");
+        prefHudValueEl.setAttribute(PREF_HUD_VALUE_ATTR, "");
+
+        prefHudEl.append(prefHudTitleEl, prefHudValueEl);
+        overlayEl.appendChild(prefHudEl);
       }
 
       if (!heartbeatEl || !heartbeatEl.isConnected) {
@@ -969,6 +1005,22 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         }
         keyHudEl.replaceChildren(...nodes);
         keyHudEl.dataset.visible = "true";
+      },
+      setPreferenceNotification(text, title) {
+        ensureOverlayDom();
+        if (!prefHudEl || !prefHudTitleEl || !prefHudValueEl) return;
+        if (!text) {
+          prefHudEl.dataset.visible = "false";
+          return;
+        }
+        prefHudTitleEl.textContent =
+          typeof title === "string" && title.trim() ? title : PREF_HUD_TITLE;
+        prefHudValueEl.textContent = String(text);
+        promoteOverlayToTopLayer();
+        if (prefHudEl.dataset.visible !== "true") {
+          void prefHudEl.offsetWidth;
+        }
+        prefHudEl.dataset.visible = "true";
       },
       getCursor() {
         return { ...cursorState };

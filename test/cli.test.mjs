@@ -137,6 +137,68 @@ describe("democorder remote URL support", () => {
         res.end(`export const MOD_LABEL = "loaded-from-module";\n`);
         return;
       }
+      if (url.pathname === "/preferences-test.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Preferences Test</title>
+  <style>
+    body { margin: 0; font-family: sans-serif; background: #ffffff; color: #111111; }
+    @media (prefers-color-scheme: dark) { body { background: #10141c; color: #f1f5f9; } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <main id="app">Preferences Test</main>
+  <script>
+    window.__prefSnapshots = [];
+    const seen = new Set();
+    const recordHudSnapshot = (hud) => {
+      if (!hud || hud.dataset.visible !== "true") return;
+      const titleEl = hud.querySelector("[data-dc-pref-title]");
+      const valueEl = hud.querySelector("[data-dc-pref-value]");
+      const valText = valueEl?.textContent || "";
+      if (!valText || seen.has(valText)) return;
+      seen.add(valText);
+      const hudCs = getComputedStyle(hud);
+      const titleCs = titleEl ? getComputedStyle(titleEl) : null;
+      const valueCs = valueEl ? getComputedStyle(valueEl) : null;
+      window.__prefSnapshots.push({
+        title: titleEl?.textContent || "",
+        value: valText,
+        bg: hudCs.backgroundColor,
+        color: valueCs?.color || "",
+        borderRadius: hudCs.borderRadius,
+        forcedColorAdjust: hudCs.forcedColorAdjust,
+        titleFontSize: parseFloat(titleCs?.fontSize || "0"),
+        valueFontSize: parseFloat(valueCs?.fontSize || "0"),
+        colorSchemeDark: matchMedia("(prefers-color-scheme: dark)").matches,
+        reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
+        forcedColorsActive: matchMedia("(forced-colors: active)").matches,
+        contrastMore: matchMedia("(prefers-contrast: more)").matches,
+        contrastLess: matchMedia("(prefers-contrast: less)").matches,
+        reducedTransparency: matchMedia("(prefers-reduced-transparency: reduce)").matches,
+      });
+    };
+    const mo = new MutationObserver(() => {
+      const hud = document.getElementById("__record_pref_hud");
+      if (hud) recordHudSnapshot(hud);
+    });
+    mo.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["data-visible"],
+    });
+  </script>
+</body>
+</html>`);
+        return;
+      }
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found");
     });
@@ -485,6 +547,11 @@ describe("democorder remote URL support", () => {
     assert.equal(onScript.includes("dispatchChangeEvent("), true);
     assert.equal(onScript.includes("isTextTypeable:"), true);
     assert.equal(onScript.includes("isFocused:"), true);
+    assert.equal(onScript.includes("setPreferenceNotification("), true);
+    assert.equal(onScript.includes("__record_pref_hud"), true);
+    assert.equal(onScript.includes("Applied user preference"), true);
+    assert.equal(onScript.includes("forced-color-adjust: none !important"), true);
+    assert.equal(onScript.includes("innerHTML"), false);
   });
 
   it("rewrites HTML Fetch response headers and decodes charsets safely for head injection", () => {
@@ -711,5 +778,138 @@ describe("democorder remote URL support", () => {
         ),
       /Injected head JavaScript failed.*intentional-mod-boom/
     );
+  });
+
+  it("emulates all five user preferences via CDP without clobbering prior features and renders the top notification bar", async (t) => {
+    let chromeBin;
+    let ffmpegBin;
+    try {
+      chromeBin = findChrome();
+      ffmpegBin = findFfmpeg();
+    } catch {
+      t.skip("Chrome 153+ or ffmpeg not available in this environment");
+      return;
+    }
+
+    const prefJson = path.join(tmpDir, "preferences-demo.recording.json");
+    await fsp.writeFile(
+      prefJson,
+      JSON.stringify({
+        url: `${baseUrl}/preferences-test.html`,
+        fps: 30,
+        viewport: { width: 640, height: 360 },
+        dpr: 1,
+        forcedColors: "active",
+        contrast: "custom",
+        reducedTransparency: "reduce",
+        waitBeforeStart: 0,
+        steps: [
+          {
+            action: "eval",
+            expression: `(() => {
+              if (
+                !matchMedia("(prefers-color-scheme: light)").matches ||
+                !matchMedia("(prefers-reduced-motion: no-preference)").matches ||
+                !matchMedia("(forced-colors: active)").matches ||
+                !matchMedia("(prefers-contrast: custom)").matches ||
+                !matchMedia("(prefers-reduced-transparency: reduce)").matches
+              ) {
+                throw new Error("Initial recording-level default preferences were not applied before step 1");
+              }
+              return true;
+            })()`,
+          },
+          { action: "setForcedColors", value: "none", duration: 0 },
+          { action: "setReducedTransparency", value: "no-preference", duration: 0 },
+          { action: "setColorScheme", value: "dark", showNotification: true, duration: 240 },
+          { action: "setReducedMotion", value: "reduce", showNotification: true, duration: 240 },
+          { action: "setForcedColors", value: "active", showNotification: true, duration: 240 },
+          { action: "setContrast", value: "more", showNotification: true, duration: 240 },
+          { action: "setReducedTransparency", value: "reduce", showNotification: true, duration: 240 },
+          {
+            action: "eval",
+            expression: `(() => {
+              const hud = document.getElementById("__record_pref_hud");
+              if (!hud || hud.dataset.visible !== "false") {
+                throw new Error("Expected preference notification to hide cleanly after step");
+              }
+              const snaps = window.__prefSnapshots || [];
+              const expectedValues = [
+                "prefers-color-scheme: dark",
+                "prefers-reduced-motion: reduce",
+                "forced-colors: active",
+                "prefers-contrast: more",
+                "prefers-reduced-transparency: reduce",
+              ];
+              const actualValues = snaps.map((s) => s.value);
+              if (JSON.stringify(actualValues) !== JSON.stringify(expectedValues)) {
+                throw new Error("Unexpected notification sequence: " + JSON.stringify(actualValues));
+              }
+              for (const s of snaps) {
+                if (s.title !== "Applied user preference") {
+                  throw new Error("Unexpected title: " + s.title);
+                }
+                if (s.color !== "rgb(255, 255, 255)") {
+                  throw new Error("Expected white notification text, got: " + s.color);
+                }
+                if (s.bg !== "rgba(0, 0, 0, 0.78)") {
+                  throw new Error("Expected transparent black bg, got: " + s.bg);
+                }
+                if (s.forcedColorAdjust !== "none") {
+                  throw new Error("Expected forced-color-adjust:none, got: " + s.forcedColorAdjust);
+                }
+                if (!(s.valueFontSize > s.titleFontSize)) {
+                  throw new Error("Expected preference value font size > title font size");
+                }
+              }
+              const last = snaps[snaps.length - 1];
+              if (
+                !last.colorSchemeDark ||
+                !last.reducedMotion ||
+                !last.forcedColorsActive ||
+                !last.contrastMore ||
+                !last.reducedTransparency
+              ) {
+                throw new Error("Prior emulated media features were clobbered: " + JSON.stringify(last));
+              }
+              return true;
+            })()`,
+          },
+          { action: "setContrast", value: "less", showNotification: false, duration: 120 },
+          {
+            action: "eval",
+            expression: `(() => {
+              if (!matchMedia("(prefers-contrast: less)").matches) {
+                throw new Error("Expected prefers-contrast: less");
+              }
+              if ((window.__prefSnapshots || []).length !== 5) {
+                throw new Error("Notification must not appear when showNotification is false");
+              }
+              return true;
+            })()`,
+          },
+        ],
+      }),
+      "utf8"
+    );
+
+    const prefOut = buildPathsInDir(tmpDir, "preferences-demo");
+    await recordJob(
+      {
+        jsonPath: prefJson,
+        ...prefOut,
+        label: "preferences-demo.recording.json",
+      },
+      {
+        chromeBin,
+        ffmpegBin,
+        av1Encoder: null,
+        encodeAv1: false,
+        generatePoster: false,
+        keepFrames: false,
+      }
+    );
+    const prefStat = await fsp.stat(prefOut.mp4Path);
+    assert.ok(prefStat.size > 0, "Should produce output MP4 for preference steps");
   });
 });
