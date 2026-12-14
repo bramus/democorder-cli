@@ -10,17 +10,24 @@ import { promisify } from "node:util";
 import { buildPageBootstrapScript } from "../dist/cli/bootstrap.js";
 import {
   assertSupportedChromeVersion,
+  findChrome,
   formatBrowserLabel,
   MIN_CHROME_MAJOR_VERSION,
   parseChromeMajorVersion,
 } from "../dist/cli/cdp.js";
+import { findFfmpeg } from "../dist/cli/encode.js";
 import {
   buildPathsInDir,
   buildRemoteFetchUrl,
+  decodeHtmlResponseBody,
   drainScreenRecordingStream,
+  extractHtmlCharset,
+  isHtmlContentType,
   loadRecordingJsonFile,
+  recordJob,
   resolveCaptureSpeed,
   resolveJobOutputPaths,
+  rewriteHtmlResponseHeaders,
   SCREEN_RECORDING_IO_CHUNK_BYTES,
 } from "../dist/cli/recorder.js";
 
@@ -94,6 +101,40 @@ describe("democorder remote URL support", () => {
         const payload = "x".repeat(2 * 1024 * 1024 + 64);
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(payload);
+        return;
+      }
+      if (url.pathname === "/inject-test.html") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'",
+        });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Inject Test</title>
+  <style>.banner { display: flex; background: red; width: 100px; height: 40px; }</style>
+</head>
+<body>
+  <div id="banner" class="banner">Banner</div>
+  <div id="status">init</div>
+  <script src="/body-check.js"></script>
+</body>
+</html>`);
+        return;
+      }
+      if (url.pathname === "/body-check.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(`
+          window.__events = window.__events || [];
+          window.__events.push("body-script");
+          window.__bannerDisplayAtBody = getComputedStyle(document.getElementById("banner")).display;
+        `);
+        return;
+      }
+      if (url.pathname === "/helper-mod.js") {
+        res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
+        res.end(`export const MOD_LABEL = "loaded-from-module";\n`);
         return;
       }
       res.writeHead(404, { "Content-Type": "text/plain" });
@@ -444,5 +485,231 @@ describe("democorder remote URL support", () => {
     assert.equal(onScript.includes("dispatchChangeEvent("), true);
     assert.equal(onScript.includes("isTextTypeable:"), true);
     assert.equal(onScript.includes("isFocused:"), true);
+  });
+
+  it("rewrites HTML Fetch response headers and decodes charsets safely for head injection", () => {
+    assert.equal(extractHtmlCharset("text/html; charset=ISO-8859-1"), "ISO-8859-1");
+    assert.equal(extractHtmlCharset('text/html; charset="utf-8"'), "utf-8");
+    assert.equal(extractHtmlCharset("text/html"), "utf-8");
+    assert.equal(isHtmlContentType("text/html; charset=utf-8"), true);
+    assert.equal(isHtmlContentType("application/xhtml+xml"), true);
+    assert.equal(isHtmlContentType("application/json"), false);
+    assert.equal(isHtmlContentType("text/css"), false);
+
+    const latin1Base64 = Buffer.from([0x63, 0x61, 0x66, 0xe9]).toString("base64");
+    assert.equal(
+      decodeHtmlResponseBody(latin1Base64, true, "text/html; charset=iso-8859-1"),
+      "café"
+    );
+
+    const rewritten = rewriteHtmlResponseHeaders([
+      { name: "Content-Type", value: "text/html; charset=iso-8859-1" },
+      { name: "Content-Length", value: "1234" },
+      { name: "Content-Encoding", value: "gzip" },
+      { name: "Transfer-Encoding", value: "chunked" },
+      { name: "X-Custom", value: "keep" },
+    ]);
+    assert.deepEqual(rewritten, [
+      { name: "Content-Type", value: "text/html; charset=utf-8" },
+      { name: "X-Custom", value: "keep" },
+    ]);
+  });
+
+  it("injects style and blocking/module script into <head> as HTML streams in and waits before recording starts", async (t) => {
+    let chromeBin;
+    let ffmpegBin;
+    try {
+      chromeBin = findChrome();
+      ffmpegBin = findFfmpeg();
+    } catch {
+      t.skip("Chrome 153+ or ffmpeg not available in this environment");
+      return;
+    }
+
+    // 1. Style + Blocking <script> in <head> (runs BEFORE body script, even under strict CSP)
+    const blockingJson = path.join(tmpDir, "inject-blocking.recording.json");
+    await fsp.writeFile(
+      blockingJson,
+      JSON.stringify({
+        url: `${baseUrl}/inject-test.html`,
+        fps: 30,
+        viewport: { width: 320, height: 240 },
+        dpr: 1,
+        waitBeforeStart: 0,
+        style: ".banner { display: none; }",
+        script: `
+          window.__events = window.__events || [];
+          window.__events.push("head-blocking:" + (document.body ? "has-body" : "no-body"));
+        `,
+        scriptType: "blocking",
+        steps: [
+          {
+            action: "eval",
+            expression: `(() => {
+              const ev = window.__events || [];
+              if (ev[0] !== "head-blocking:no-body" || ev[1] !== "body-script") {
+                throw new Error("Unexpected execution order: " + JSON.stringify(ev));
+              }
+              if (window.__bannerDisplayAtBody !== "none") {
+                throw new Error("Expected injected style before body script, got: " + window.__bannerDisplayAtBody);
+              }
+              return true;
+            })()`,
+          },
+          { action: "wait", duration: 150 },
+        ],
+      }),
+      "utf8"
+    );
+
+    const blockingOut = buildPathsInDir(tmpDir, "inject-blocking");
+    await recordJob(
+      {
+        jsonPath: blockingJson,
+        ...blockingOut,
+        label: "inject-blocking.recording.json",
+      },
+      {
+        chromeBin,
+        ffmpegBin,
+        av1Encoder: null,
+        encodeAv1: false,
+        generatePoster: false,
+        keepFrames: false,
+      }
+    );
+    const blockingStat = await fsp.stat(blockingOut.mp4Path);
+    assert.ok(blockingStat.size > 0, "Should produce output MP4 after blocking head injection");
+
+    // 2. Module <script type="module"> in <head> with static import + top-level await
+    const moduleJson = path.join(tmpDir, "inject-module.recording.json");
+    await fsp.writeFile(
+      moduleJson,
+      JSON.stringify({
+        url: `${baseUrl}/inject-test.html`,
+        fps: 30,
+        viewport: { width: 320, height: 240 },
+        dpr: 1,
+        waitBeforeStart: 0,
+        style: ".banner { display: none; }",
+        script: `
+          import { MOD_LABEL } from "./helper-mod.js";
+          await new Promise((r) => setTimeout(r, 250));
+          document.getElementById("status").textContent = MOD_LABEL;
+          window.__moduleFinished = true;
+        `,
+        scriptType: "module",
+        steps: [
+          {
+            action: "eval",
+            expression: `(() => {
+              if (!window.__moduleFinished) {
+                throw new Error("Recording started before async module script finished!");
+              }
+              const txt = document.getElementById("status")?.textContent;
+              if (txt !== "loaded-from-module") {
+                throw new Error("Unexpected module DOM result: " + txt);
+              }
+              return true;
+            })()`,
+          },
+          { action: "wait", duration: 150 },
+        ],
+      }),
+      "utf8"
+    );
+
+    const moduleOut = buildPathsInDir(tmpDir, "inject-module");
+    await recordJob(
+      {
+        jsonPath: moduleJson,
+        ...moduleOut,
+        label: "inject-module.recording.json",
+      },
+      {
+        chromeBin,
+        ffmpegBin,
+        av1Encoder: null,
+        encodeAv1: false,
+        generatePoster: false,
+        keepFrames: false,
+      }
+    );
+    const moduleStat = await fsp.stat(moduleOut.mp4Path);
+    assert.ok(moduleStat.size > 0, "Should produce output MP4 after async module head injection");
+
+    // 3. Throwing injected script blocks recording from starting
+    const errorJson = path.join(tmpDir, "inject-error.recording.json");
+    await fsp.writeFile(
+      errorJson,
+      JSON.stringify({
+        url: `${baseUrl}/inject-test.html`,
+        fps: 30,
+        viewport: { width: 320, height: 240 },
+        dpr: 1,
+        waitBeforeStart: 0,
+        script: `throw new Error("intentional-head-boom");`,
+        scriptType: "blocking",
+        steps: [{ action: "wait", duration: 100 }],
+      }),
+      "utf8"
+    );
+    const errorOut = buildPathsInDir(tmpDir, "inject-error");
+    await assert.rejects(
+      () =>
+        recordJob(
+          {
+            jsonPath: errorJson,
+            ...errorOut,
+            label: "inject-error.recording.json",
+          },
+          {
+            chromeBin,
+            ffmpegBin,
+            av1Encoder: null,
+            encodeAv1: false,
+            generatePoster: false,
+            keepFrames: false,
+          }
+        ),
+      /Injected head JavaScript failed.*intentional-head-boom/
+    );
+
+    // 4. Rejected top-level await in module script also fails cleanly before recording starts
+    const modErrorJson = path.join(tmpDir, "inject-mod-error.recording.json");
+    await fsp.writeFile(
+      modErrorJson,
+      JSON.stringify({
+        url: `${baseUrl}/inject-test.html`,
+        fps: 30,
+        viewport: { width: 320, height: 240 },
+        dpr: 1,
+        waitBeforeStart: 0,
+        script: `await new Promise((r) => setTimeout(r, 40)); throw new Error("intentional-mod-boom");`,
+        scriptType: "module",
+        steps: [{ action: "wait", duration: 100 }],
+      }),
+      "utf8"
+    );
+    const modErrorOut = buildPathsInDir(tmpDir, "inject-mod-error");
+    await assert.rejects(
+      () =>
+        recordJob(
+          {
+            jsonPath: modErrorJson,
+            ...modErrorOut,
+            label: "inject-mod-error.recording.json",
+          },
+          {
+            chromeBin,
+            ffmpegBin,
+            av1Encoder: null,
+            encodeAv1: false,
+            generatePoster: false,
+            keepFrames: false,
+          }
+        ),
+      /Injected head JavaScript failed.*intentional-mod-boom/
+    );
   });
 });

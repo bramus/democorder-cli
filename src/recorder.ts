@@ -15,10 +15,15 @@ import {
   estimateStepDurationMs,
   estimateTotalDurationMs,
   extractRecordingStemFromUrl,
+  hasHeadInjection,
+  HEAD_INJECTION_ATTR,
+  HEAD_INJECTION_PROMISE_KEY,
+  injectHeadCodeIntoHtml,
   isFocusedElementSelector,
   isRemoteRecordingUrl,
   isStepEnabled,
   MAX_IMPORT_BYTES,
+  normalizeHeadInjectionConfig,
   normalizePointerType,
   normalizeScrollbarOption,
   parseCoordinate,
@@ -32,6 +37,8 @@ import {
   validateRemoteRecordingUrl,
   type DragStep,
   type EasingName,
+  type HeadInjectionConfig,
+  type HeadInjectionExecutionResult,
   type PointerType,
   type RecordingConfig,
   type SourceUrlKind,
@@ -582,6 +589,65 @@ export async function loadRecordingJsonFile(
   return { config: sanitized, resolvedUrl, candidates, urlKind, urlNote, sourceUrl };
 }
 
+export interface CdpHeaderEntry {
+  name: string;
+  value: string;
+}
+
+export function extractHtmlCharset(contentType: string | undefined): string {
+  if (!contentType) return "utf-8";
+  const match = /\bcharset\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i.exec(contentType);
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").trim();
+  return raw || "utf-8";
+}
+
+export function decodeHtmlResponseBody(
+  data: string,
+  base64Encoded: boolean,
+  contentType?: string
+): string {
+  if (!base64Encoded) return data;
+  const bytes = Buffer.from(data, "base64");
+  const charset = extractHtmlCharset(contentType);
+  try {
+    return new TextDecoder(charset).decode(bytes);
+  } catch {
+    return bytes.toString("utf8");
+  }
+}
+
+export function rewriteHtmlResponseHeaders(
+  headers: readonly CdpHeaderEntry[]
+): CdpHeaderEntry[] {
+  const out: CdpHeaderEntry[] = [];
+  for (const h of headers) {
+    const lower = h.name.toLowerCase();
+    if (
+      lower === "content-length" ||
+      lower === "content-encoding" ||
+      lower === "transfer-encoding"
+    ) {
+      continue;
+    }
+    if (lower === "content-type") {
+      const hasCharset = /\bcharset\s*=/i.test(h.value);
+      const updated = hasCharset
+        ? h.value.replace(/\bcharset\s*=\s*(?:"[^"]*"|'[^']*'|[^;\s]+)/i, "charset=utf-8")
+        : `${h.value}; charset=utf-8`;
+      out.push({ name: h.name, value: updated });
+      continue;
+    }
+    out.push({ name: h.name, value: h.value });
+  }
+  return out;
+}
+
+export function isHtmlContentType(contentType: string | undefined): boolean {
+  if (!contentType || !contentType.trim()) return true;
+  const mime = contentType.split(";", 1)[0].trim().toLowerCase();
+  return mime === "text/html" || mime === "application/xhtml+xml";
+}
+
 export async function recordJob(
   job: RecordJob,
   options: RecordRuntimeOptions
@@ -756,6 +822,12 @@ export async function recordJob(
     const showScrollbars = normalizeScrollbarOption(config.scrollbar) === true;
 
     const baseSelectCss = buildBaseSelectEnforcementCss(config.steps);
+    const headInjection: HeadInjectionConfig | null = normalizeHeadInjectionConfig({
+      style: config.style,
+      script: config.script,
+      scriptType: config.scriptType,
+    });
+    const hasHeadInject = hasHeadInjection(headInjection);
 
     const bootstrapScript = buildPageBootstrapScript({
       cursorEnabled,
@@ -771,6 +843,98 @@ export async function recordJob(
     await send("Page.addScriptToEvaluateOnNewDocument", {
       source: bootstrapScript,
     });
+
+    let headInjectionResponseCount = 0;
+    if (hasHeadInject && headInjection) {
+      const frameTree = await send<{ frameTree?: { frame?: { id?: string } } }>(
+        "Page.getFrameTree"
+      );
+      let mainFrameId = frameTree.frameTree?.frame?.id ?? "";
+      on("Page.frameNavigated", (params) => {
+        const frame = params.frame as { id?: string; parentId?: string } | undefined;
+        if (frame && !frame.parentId && typeof frame.id === "string" && frame.id) {
+          mainFrameId = frame.id;
+        }
+      });
+
+      // Bypass upstream CSP so injected <style> and <script> tags in <head> always execute.
+      await send("Page.setBypassCSP", { enabled: true });
+      await send("Fetch.enable", {
+        patterns: [{ requestStage: "Response", resourceType: "Document" }],
+      });
+
+      on("Fetch.requestPaused", (params) => {
+        void (async () => {
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          if (!requestId) return;
+          const continueResp = () =>
+            send("Fetch.continueResponse", { requestId }).catch(() => {});
+
+          try {
+            const frameId = typeof params.frameId === "string" ? params.frameId : "";
+            const statusCode =
+              typeof params.responseStatusCode === "number"
+                ? params.responseStatusCode
+                : undefined;
+            const statusText =
+              typeof params.responseStatusText === "string"
+                ? params.responseStatusText
+                : undefined;
+            const responseErrorReason =
+              typeof params.responseErrorReason === "string"
+                ? params.responseErrorReason
+                : undefined;
+            const rawHeaders = Array.isArray(params.responseHeaders)
+              ? (params.responseHeaders as CdpHeaderEntry[])
+              : [];
+
+            if (
+              responseErrorReason ||
+              (mainFrameId && frameId && frameId !== mainFrameId) ||
+              (statusCode !== undefined &&
+                (statusCode < 200 || statusCode === 204 || statusCode === 304 || (statusCode >= 300 && statusCode < 400)))
+            ) {
+              await continueResp();
+              return;
+            }
+
+            const ctHeader = rawHeaders.find(
+              (h) => typeof h?.name === "string" && h.name.toLowerCase() === "content-type"
+            );
+            if (!isHtmlContentType(ctHeader?.value)) {
+              await continueResp();
+              return;
+            }
+
+            const bodyRes = await send<{ body?: string; base64Encoded?: boolean }>(
+              "Fetch.getResponseBody",
+              { requestId }
+            );
+            const rawHtml = decodeHtmlResponseBody(
+              bodyRes.body ?? "",
+              Boolean(bodyRes.base64Encoded),
+              ctHeader?.value
+            );
+            const rewrittenHtml = injectHeadCodeIntoHtml(rawHtml, headInjection, {
+              trackScriptExecution: true,
+            });
+            const nextHeaders = rewriteHtmlResponseHeaders(rawHeaders);
+
+            await send("Fetch.fulfillRequest", {
+              requestId,
+              responseCode: statusCode ?? 200,
+              ...(statusText ? { responsePhrase: statusText } : {}),
+              responseHeaders: nextHeaders,
+              body: Buffer.from(rewrittenHtml, "utf8").toString("base64"),
+            });
+            headInjectionResponseCount += 1;
+          } catch {
+            await continueResp();
+          }
+        })();
+      });
+    }
+
     const browserLabel = formatBrowserLabel(browserVersion.product);
     progress.completePhase("launch", `Launched ${browserLabel}`, {
       detail: `(headless, ${viewportWidth}×${viewportHeight} @ ${dpr}×, ${fps} fps)`,
@@ -803,6 +967,61 @@ export async function recordJob(
       }
       return res.result?.value as T;
     };
+
+    if (hasHeadInject && headInjection) {
+      if (headInjection.style) {
+        const hasInjectedStyle = await evalVal<boolean>(
+          `Boolean(document.querySelector('style[${HEAD_INJECTION_ATTR}="style"]'))`
+        );
+        if (!hasInjectedStyle || headInjectionResponseCount === 0) {
+          throw new Error(
+            "Failed to inject custom style into page <head> before recording start."
+          );
+        }
+      }
+      if (headInjection.script) {
+        progress.updatePhase("prepare", "Waiting for injected JavaScript...");
+        const scriptResult = await evalVal<
+          | HeadInjectionExecutionResult
+          | { missing: true }
+          | { timedOut: true }
+        >(
+          `(async () => {
+            const p = window[${JSON.stringify(HEAD_INJECTION_PROMISE_KEY)}];
+            if (!p || typeof p.then !== "function") {
+              return { missing: true };
+            }
+            return await Promise.race([
+              Promise.resolve(p),
+              new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 20000)),
+            ]);
+          })()`,
+          true
+        );
+        if (!scriptResult || "missing" in scriptResult) {
+          throw new Error(
+            "Injected head JavaScript did not execute before recording start."
+          );
+        }
+        if ("timedOut" in scriptResult) {
+          throw new Error(
+            "Timed out waiting for injected head JavaScript to finish executing."
+          );
+        }
+        if (scriptResult.status !== "ok") {
+          throw new Error(
+            `Injected head JavaScript failed: ${scriptResult.error || "Unknown error"}`
+          );
+        }
+      }
+      await evalVal(
+        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        true
+      ).catch(() => {});
+      await evalVal(
+        "window.__democorderOverlayScrollbars && window.__democorderOverlayScrollbars.clear()"
+      ).catch(() => {});
+    }
 
     progress.updatePhase(
       "prepare",
