@@ -15,7 +15,7 @@ import {
   MIN_CHROME_MAJOR_VERSION,
   parseChromeMajorVersion,
 } from "../dist/cli/cdp.js";
-import { findFfmpeg } from "../dist/cli/encode.js";
+import { buildCfrFilterPrefix, findFfmpeg } from "../dist/cli/encode.js";
 import {
   buildPathsInDir,
   buildRemoteFetchUrl,
@@ -962,6 +962,15 @@ describe("democorder remote URL support", () => {
         scrollbar: true,
         waitBeforeStart: 0,
         steps: [
+          {
+            action: "eval",
+            expression: `(() => {
+              if (!document.getElementById("__democorder_scrollbar_styles")) {
+                throw new Error("Overlay scrollbar stylesheet should be pre-injected before the first scroll step");
+              }
+              return true;
+            })()`,
+          },
           { action: "scroll", axis: "vertical", by: 1200, duration: 500, easing: "easeInOutQuad" },
           {
             action: "eval",
@@ -1015,5 +1024,111 @@ describe("democorder remote URL support", () => {
     // At 0.5x captureSpeed, 900ms of scroll should take ~1.8s recording (+ launch/encode overhead),
     // definitely well under 15s (would double-scale + stall on lazy image if broken).
     assert.ok(elapsedMs < 15000, `Scroll recording took unexpectedly long: ${Math.round(elapsedMs)}ms`);
+  });
+
+  it("buildCfrFilterPrefix de-jitters VFR 60.06Hz drift and oracle stretches without dropping or duplicating active frames", async (t) => {
+    let ffmpegBin;
+    try {
+      ffmpegBin = findFfmpeg();
+    } catch {
+      t.skip("ffmpeg not available in this environment");
+      return;
+    }
+
+    // Generate a 32-frame VFR MP4 (time_base=1/60000, matching Chrome's Page.startScreenRecording)
+    // where frame N has exact luminance (16 + N*6) and timestamps reproduce Chrome's VFR behavior:
+    // - Frame 0 at t=0
+    // - Frames 1..15 at phase 0.550 with 16.65ms spacing (crosses 0.500 cliff)
+    // - Frames 16..25 stretched to 18.6ms each (VideoCaptureOracle smooth-stretch)
+    // - Frames 26..31 after a 300ms idle pause
+    const vfrPath = path.join(tmpDir, "vfr-oracle.mp4");
+    const warpExpr =
+      "if(eq(N\\,0)\\,0\\," +
+      "if(lte(N\\,15)\\,round((0.009167+(N-1)*0.01665)/TB)\\," +
+      "if(lte(N\\,25)\\,round((0.009167+14*0.01665+(N-15)*0.0186)/TB)\\," +
+      "round((0.009167+14*0.01665+10*0.0186+0.300+(N-26)*0.01665)/TB))))";
+
+    await execFileAsync(ffmpegBin, [
+      "-y",
+      "-v",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=black:s=16x16:r=60:d=0.55",
+      "-frames:v",
+      "32",
+      "-vf",
+      `format=gray,geq=lum='16+N*6',settb=1/60000,setpts='${warpExpr}'`,
+      "-fps_mode",
+      "vfr",
+      "-enc_time_base",
+      "1/60000",
+      "-video_track_timescale",
+      "60000",
+      "-c:v",
+      "libx264",
+      "-crf",
+      "0",
+      "-preset",
+      "ultrafast",
+      vfrPath,
+    ]);
+
+    const readLumaFrames = async (vfPrefix) => {
+      const outRaw = path.join(tmpDir, `luma-${Math.random().toString(36).slice(2)}.gray`);
+      await execFileAsync(ffmpegBin, [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        vfrPath,
+        "-fps_mode",
+        "cfr",
+        "-r",
+        "60",
+        "-vf",
+        `${vfPrefix}format=gray`,
+        "-f",
+        "rawvideo",
+        outRaw,
+      ]);
+      const buf = await fsp.readFile(outRaw);
+      await fsp.unlink(outRaw).catch(() => {});
+      const frames = [];
+      for (let off = 0; off < buf.length; off += 16 * 16) {
+        frames.push(buf[off]);
+      }
+      return frames;
+    };
+
+    const naiveFrames = await readLumaFrames("fps=60,");
+    const dejitterFrames = await readLumaFrames(buildCfrFilterPrefix(60, 1));
+
+    // Active frames 1..25 have exact luma values 22, 28, ..., 166.
+    // Confirm the fixture actually triggers aliasing under naive `fps=60`:
+    const activeExpected = Array.from({ length: 25 }, (_, i) => 16 + (i + 1) * 6);
+    const naiveStart = naiveFrames.indexOf(activeExpected[0]);
+    assert.notDeepEqual(
+      naiveFrames.slice(naiveStart, naiveStart + activeExpected.length),
+      activeExpected,
+      "Fixture should reproduce VFR-to-CFR aliasing under naive fps=60"
+    );
+
+    // With buildCfrFilterPrefix(60, 1), EVERY active frame 1..25 must appear once consecutively
+    // (0 dropped frames and 0 duplicate freeze frames during the 16.65ms + 18.6ms active burst).
+    const firstActiveIdx = dejitterFrames.indexOf(activeExpected[0]);
+    assert.ok(firstActiveIdx >= 0, "First active frame must be present in de-jittered output");
+    assert.deepEqual(
+      dejitterFrames.slice(firstActiveIdx, firstActiveIdx + activeExpected.length),
+      activeExpected,
+      "De-jittered CFR output must emit every active VSync frame exactly once with no drops or duplicates"
+    );
+
+    // Total output frame count must stay reconciled with true wall-clock duration (~49-51 frames)
+    assert.ok(
+      Math.abs(dejitterFrames.length - naiveFrames.length) <= 2,
+      `De-jittered frame count (${dejitterFrames.length}) should match wall-clock frame count (${naiveFrames.length})`
+    );
   });
 });

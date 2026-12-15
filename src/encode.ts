@@ -161,19 +161,59 @@ export interface ExtractFramesOptions {
 }
 
 /**
+ * Builds the leading FFmpeg video filter prefix that converts Chrome's VFR
+ * `Page.startScreenRecording` stream to lock-step CFR at `fps` without phase
+ * aliasing or `VideoCaptureOracle` duplicate/dropped frames.
+ *
+ * Chrome captures on a slightly off-nominal VSync clock (~16.65 ms on 60 Hz
+ * macOS displays) at an arbitrary start phase, and its `VideoCaptureOracle`
+ * smooth-stretches consecutive frame timestamps (17.5–22 ms) without actually
+ * dropping frames. Feeding raw VFR timestamps directly into `fps=${fps}` causes
+ * packets near the 0.5-frame rounding cliff to alias into dropped frames or
+ * inserted freeze frames.
+ *
+ * Normalization:
+ * 1. `settb=1/(fps*1000)` rescales input PTS into an exact 1000-ticks-per-frame
+ *    timebase regardless of input container timebase (avoiding int64 truncation).
+ * 2. Stateful `setpts` snaps single-VSync deltas (`0.55..1.45` frames) to exact
+ *    `+1` capture ticks while bounding drift (`<= 8` frames), preserves true
+ *    1-frame drops (`1.45..2.5` frames), and re-anchors to wall-clock elapsed
+ *    time on static idle holds (`>= 2.5` frames) so total duration stays exact.
+ * 3. When `captureSpeed < 1`, scales the de-jittered timeline by `captureSpeed`
+ *    with a +10-tick (+0.01 frame) nudge so exact 0.5× half-frame ticks never
+ *    oscillate on `fps`'s 0.5 rounding boundary.
+ */
+export function buildCfrFilterPrefix(fps: number, captureSpeed: number): string {
+  const safeFps = Math.max(1, Math.round(fps));
+  const tbDen = safeFps * 1000;
+  const stepTicks = 1000;
+  const dExpr = `(PTS-PREV_INPTS)*TB*${safeFps}`;
+  const wallFrames = `(PTS-STARTPTS)*TB*${safeFps}`;
+  const wallTicks = `round(${wallFrames})*${stepTicks}`;
+  const driftFrames = `abs(${wallFrames}-(PREV_OUTPTS/${stepTicks}+1))`;
+
+  const dejitterExpr =
+    `if(eq(N\\,0)\\,0\\,` +
+    `if(lt(${dExpr}\\,0.55)\\,max(PREV_OUTPTS\\,${wallTicks})\\,` +
+    `if(lte(${dExpr}\\,1.45)\\,if(lte(${driftFrames}\\,8)\\,PREV_OUTPTS+${stepTicks}\\,max(PREV_OUTPTS\\,${wallTicks}))\\,` +
+    `if(lt(${dExpr}\\,2.5)\\,PREV_OUTPTS+round(${dExpr})*${stepTicks}\\,` +
+    `max(PREV_OUTPTS+2*${stepTicks}\\,${wallTicks})))))`;
+
+  if (captureSpeed > 0 && captureSpeed < 1) {
+    return `settb=1/${tbDen},setpts='${dejitterExpr}',setpts=${captureSpeed}*PTS+10,fps=${safeFps},`;
+  }
+  return `settb=1/${tbDen},setpts='${dejitterExpr}',fps=${safeFps},`;
+}
+
+/**
  * Extracts CFR PNG frames from a captured MP4 into `framesDir` for `--keep-frames`.
  */
 export async function extractFramesFromVideo(
   opts: ExtractFramesOptions
 ): Promise<number> {
   await fsp.mkdir(opts.framesDir, { recursive: true });
-  const speedFilter =
-    opts.captureSpeed > 0 && opts.captureSpeed < 1
-      ? `setpts=${opts.captureSpeed}*PTS,`
-      : "";
-  // Apply `fps` right after `setpts` so CFR resampling derives frame spans from
-  // scaled PTS rather than stale unscaled VFR packet durations after idle holds.
-  const vf = `${speedFilter}fps=${opts.fps},scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos`;
+  const cfrPrefix = buildCfrFilterPrefix(opts.fps, opts.captureSpeed);
+  const vf = `${cfrPrefix}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos`;
   const framePattern = path.join(opts.framesDir, "frame_%04d.png");
 
   const args = [
@@ -286,13 +326,7 @@ export async function encodeMediaOutputs(
     opts.captureMp4Path,
   ];
   const cfrArgs = ["-fps_mode", "cfr", "-r", String(opts.fps)];
-  const speedFilter =
-    opts.captureSpeed > 0 && opts.captureSpeed < 1
-      ? `setpts=${opts.captureSpeed}*PTS,`
-      : "";
-  // Apply `fps` right after `setpts` (and before `scale`) so CFR resampling derives
-  // frame spans from scaled PTS rather than stale unscaled VFR packet durations.
-  const cfrPrefix = `${speedFilter}fps=${opts.fps},`;
+  const cfrPrefix = buildCfrFilterPrefix(opts.fps, opts.captureSpeed);
   const srgbColorTags = [
     "-color_primaries",
     "bt709",

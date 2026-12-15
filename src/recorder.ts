@@ -1076,6 +1076,16 @@ export async function recordJob(
       ? await capturePosterPng()
       : null;
 
+    if (showScrollbars) {
+      await evalVal(
+        "window.__democorderOverlayScrollbars && window.__democorderOverlayScrollbars.ensureDom()"
+      ).catch(() => {});
+      await evalVal(
+        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+        true
+      ).catch(() => {});
+    }
+
     progress.updatePhase("prepare", "Starting screen recording...");
     try {
       await send("Page.startScreenRecording", {
