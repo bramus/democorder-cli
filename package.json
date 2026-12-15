@@ -1,6 +1,6 @@
 {
   "name": "democorder",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "🌸 The Democorder CLI — Scripted, reproducible web demo recordings.",
   "type": "module",
   "license": "MIT",
