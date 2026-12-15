@@ -61,7 +61,9 @@ import {
   formatBrowserLabel,
   launchChrome,
   MIN_CHROME_MAJOR_VERSION,
+  resolveHeadlessMode,
   sleep,
+  type BrowserDisplayMode,
   type CdpSession,
 } from "./cdp.js";
 import {
@@ -69,6 +71,7 @@ import {
   extractFramesFromVideo,
   formatBytes,
   makeEven,
+  savePosterImage,
   type Av1Encoder,
 } from "./encode.js";
 import {
@@ -464,9 +467,11 @@ export async function fetchRecordingJsonFromUrl(
 
 export interface RecordRuntimeOptions {
   chromeBin: string;
-  ffmpegBin: string;
+  ffmpegBin?: string | null;
   av1Encoder: Av1Encoder;
   encodeAv1: boolean;
+  rawAv1?: boolean;
+  browserMode?: BrowserDisplayMode;
   generatePoster: boolean;
   keepFrames: boolean;
   captureSpeed?: CaptureSpeedOption;
@@ -761,6 +766,29 @@ export async function recordJob(
     : [];
   const extraFlags = validateChromeFlags(config.chromeFlags);
 
+  const captureSpeed = resolveCaptureSpeed(options.captureSpeed, fps);
+  const rawAv1 = Boolean(options.rawAv1);
+  if (rawAv1 && options.keepFrames) {
+    throw new Error(
+      "--raw-av1 cannot be combined with --keep-frames (frame extraction requires ffmpeg)."
+    );
+  }
+  if (rawAv1 && captureSpeed < 1) {
+    throw new Error(
+      "--raw-av1 cannot be combined with --capture-speed < 1 (speed scaling requires ffmpeg)."
+    );
+  }
+  if (!rawAv1 && !options.ffmpegBin) {
+    throw new Error(
+      "ffmpeg is required unless --raw-av1 is specified."
+    );
+  }
+
+  const { headless, reason: headlessReason } = resolveHeadlessMode(
+    options.browserMode ?? "auto",
+    fps
+  );
+
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "democorder-"));
   const profileDir = path.join(tmpDir, "chrome-profile");
   await fsp.mkdir(profileDir, { recursive: true });
@@ -769,7 +797,10 @@ export async function recordJob(
   let cdp: CdpSession | null = null;
 
   try {
-    progress.startPhase("launch", "Launching headless Chrome...");
+    progress.startPhase(
+      "launch",
+      headless ? "Launching headless Chrome..." : "Launching Chrome (headful)..."
+    );
     const launchFlags = [...extraFlags];
     if (!launchFlags.some((f) => f.startsWith("--force-color-profile="))) {
       launchFlags.push("--force-color-profile=srgb");
@@ -781,7 +812,9 @@ export async function recordJob(
       launchFlags.push(`--window-size=${viewportWidth},${viewportHeight}`);
     }
 
-    const launched = await launchChrome(options.chromeBin, profileDir, launchFlags);
+    const launched = await launchChrome(options.chromeBin, profileDir, launchFlags, {
+      headless,
+    });
     chrome = launched.chrome;
     cdp = await createCdpSession(launched.pageWsUrl);
     const { send, on, once } = cdp;
@@ -799,7 +832,6 @@ export async function recordJob(
     await send("Runtime.enable");
     await send("Page.bringToFront").catch(() => {});
 
-    const captureSpeed = resolveCaptureSpeed(options.captureSpeed, fps);
     const scaleMs = (ms: number): number => (ms <= 0 ? 0 : ms / captureSpeed);
     const sleepDemo = (ms: number): Promise<void> => sleep(scaleMs(ms));
     const inputStepMs = 1000 / Math.max(30, Math.min(120, fps));
@@ -949,9 +981,19 @@ export async function recordJob(
     }
 
     const browserLabel = formatBrowserLabel(browserVersion.product);
+    const modeDetail = headless
+      ? "headless"
+      : headlessReason === "high-fps"
+        ? "headful, >60fps"
+        : "headful";
     progress.completePhase("launch", `Launched ${browserLabel}`, {
-      detail: `(headless, ${viewportWidth}×${viewportHeight} @ ${dpr}×, ${fps} fps)`,
+      detail: `(${modeDetail}, ${viewportWidth}×${viewportHeight} @ ${dpr}×, ${fps} fps)`,
     });
+    if (headlessReason === "no-gui-fallback") {
+      progress.onInfo(
+        `Recording requested ${fps} fps (>60 fps), but no GUI display was detected; falling back to headless (~60 Hz).`
+      );
+    }
 
     progress.startPhase("prepare", "Loading page...");
     const loadPromise = once("Page.loadEventFired", 30000);
@@ -2549,22 +2591,29 @@ export async function recordJob(
     const parsedOut = path.parse(outPaths.mp4Path);
     const framesDir = path.join(parsedOut.dir, `${parsedOut.name}-frames`);
     const framesDisplay = `${formatDisplayPath(framesDir)}/`;
-    const willEncodeAv1 = options.encodeAv1 && Boolean(options.av1Encoder);
+    const willEncodeAv1 = !rawAv1 && options.encodeAv1 && Boolean(options.av1Encoder);
     const willSavePoster = options.generatePoster && Boolean(posterSourceBuf);
 
     const plannedOutputs: Array<{ label: string; displayPath: string }> = [];
     if (options.keepFrames) {
       plannedOutputs.push({ label: "Saved frames", displayPath: framesDisplay });
     }
-    plannedOutputs.push({
-      label: "Encoded H.264",
-      displayPath: formatDisplayPath(outPaths.mp4Path),
-    });
-    if (willEncodeAv1) {
+    if (rawAv1) {
       plannedOutputs.push({
-        label: "Encoded AV1",
-        displayPath: formatDisplayPath(outPaths.av1Path),
+        label: "Saved raw AV1",
+        displayPath: formatDisplayPath(outPaths.mp4Path),
       });
+    } else {
+      plannedOutputs.push({
+        label: "Encoded H.264",
+        displayPath: formatDisplayPath(outPaths.mp4Path),
+      });
+      if (willEncodeAv1) {
+        plannedOutputs.push({
+          label: "Encoded AV1",
+          displayPath: formatDisplayPath(outPaths.av1Path),
+        });
+      }
     }
     if (willSavePoster) {
       plannedOutputs.push({
@@ -2580,10 +2629,60 @@ export async function recordJob(
     );
     const outputGap = plannedOutputs.length > 1 ? 2 : 1;
 
+    if (rawAv1) {
+      progress.startPhase("encodeAv1", "Saving raw AV1...");
+      await fsp.mkdir(path.dirname(outPaths.mp4Path), { recursive: true });
+      await fsp.copyFile(rawCapturePath, outPaths.mp4Path);
+      const mp4Size = (await fsp.stat(outPaths.mp4Path)).size;
+      progress.completePhase("encodeAv1", "Saved raw AV1", {
+        target: {
+          text: formatDisplayPath(outPaths.mp4Path),
+          style: "file",
+          labelWidth: outputLabelWidth,
+          targetWidth: outputPathWidth,
+          gap: outputGap,
+        },
+        detail: `(${formatBytes(mp4Size)})`,
+      });
+
+      let posterSize: number | null = null;
+      if (willSavePoster && posterSourceBuf) {
+        posterSize = await savePosterImage({
+          posterSourceBuf,
+          outputWidth,
+          outputHeight,
+          posterPath: outPaths.posterPath,
+          onStageStart: (stage, msg) => progress.startPhase(stage, msg),
+          onStageComplete: (stage, info) =>
+            progress.completePhase(stage, info.label, {
+              target: {
+                text: formatDisplayPath(info.outputPath),
+                style: "file",
+                labelWidth: outputLabelWidth,
+                targetWidth: outputPathWidth,
+                gap: outputGap,
+              },
+              detail: `(${formatBytes(info.sizeBytes)})`,
+            }),
+        });
+      }
+
+      const sizeParts = [`AV1 (raw) ${formatBytes(mp4Size)}`];
+      if (posterSize !== null) sizeParts.push(`poster ${formatBytes(posterSize)}`);
+      const displayOut = formatDisplayPath(outPaths.mp4Path);
+      progress.onComplete(
+        `${displayOut} (${sizeParts.join(", ")})`,
+        performance.now() - jobStartMs
+      );
+      return;
+    }
+
+    const ffmpegBin = options.ffmpegBin!;
+
     if (options.keepFrames) {
       progress.startPhase("saveFrames", `Extracting ${totalOutputFrames} frames...`);
       const savedCount = await extractFramesFromVideo({
-        ffmpegBin: options.ffmpegBin,
+        ffmpegBin,
         captureMp4Path: rawCapturePath,
         framesDir,
         fps,
@@ -2612,7 +2711,7 @@ export async function recordJob(
     }
 
     const { mp4Size, av1Size, posterSize } = await encodeMediaOutputs({
-      ffmpegBin: options.ffmpegBin,
+      ffmpegBin,
       av1Encoder: options.av1Encoder,
       encodeAv1: options.encodeAv1,
       generatePoster: options.generatePoster,

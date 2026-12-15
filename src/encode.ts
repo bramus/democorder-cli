@@ -306,6 +306,36 @@ export interface EncodeMediaOptions {
   ) => void;
 }
 
+export interface SavePosterOptions {
+  posterSourceBuf: Buffer;
+  outputWidth: number;
+  outputHeight: number;
+  posterPath: string;
+  onStageStart?: (stage: "poster", message: string) => void;
+  onStageComplete?: (stage: "poster", info: EncodeStageCompleteInfo) => void;
+}
+
+/**
+ * Resizes and encodes a PNG screenshot buffer into an `.avif` poster image via
+ * `sharp` without requiring `ffmpeg`.
+ */
+export async function savePosterImage(opts: SavePosterOptions): Promise<number> {
+  opts.onStageStart?.("poster", "Saving poster...");
+  const avifBuf = await sharp(opts.posterSourceBuf)
+    .resize(opts.outputWidth, opts.outputHeight, { kernel: sharp.kernel.lanczos3 })
+    .avif({ quality: 45, effort: 8, chromaSubsampling: "4:2:0" })
+    .toBuffer();
+  await fsp.mkdir(path.dirname(opts.posterPath), { recursive: true });
+  await fsp.writeFile(opts.posterPath, avifBuf);
+  const posterSize = avifBuf.byteLength;
+  opts.onStageComplete?.("poster", {
+    label: "Saved poster",
+    outputPath: opts.posterPath,
+    sizeBytes: posterSize,
+  });
+  return posterSize;
+}
+
 export interface EncodeMediaResult {
   mp4Size: number;
   av1Size: number | null;
@@ -463,17 +493,13 @@ export async function encodeMediaOutputs(
 
   let posterSize: number | null = null;
   if (opts.generatePoster && opts.posterSourceBuf) {
-    opts.onStageStart?.("poster", "Saving poster...");
-    const avifBuf = await sharp(opts.posterSourceBuf)
-      .resize(opts.outputWidth, opts.outputHeight, { kernel: sharp.kernel.lanczos3 })
-      .avif({ quality: 45, effort: 8, chromaSubsampling: "4:2:0" })
-      .toBuffer();
-    await fsp.writeFile(opts.posterPath, avifBuf);
-    posterSize = avifBuf.byteLength;
-    opts.onStageComplete?.("poster", {
-      label: "Saved poster",
-      outputPath: opts.posterPath,
-      sizeBytes: posterSize,
+    posterSize = await savePosterImage({
+      posterSourceBuf: opts.posterSourceBuf,
+      outputWidth: opts.outputWidth,
+      outputHeight: opts.outputHeight,
+      posterPath: opts.posterPath,
+      onStageStart: opts.onStageStart,
+      onStageComplete: opts.onStageComplete,
     });
   }
 

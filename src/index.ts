@@ -12,7 +12,7 @@ import {
   isStepEnabled,
   validateRemoteRecordingUrl,
 } from "democorder-lib";
-import { findChrome } from "./cdp.js";
+import { findChrome, type BrowserDisplayMode } from "./cdp.js";
 import { detectAv1Encoder, findFfmpeg } from "./encode.js";
 import {
   createPalette,
@@ -42,6 +42,8 @@ interface CliArgs {
   urlOverride?: string;
   baseUrl?: string;
   encodeAv1: boolean;
+  rawAv1: boolean;
+  browserMode: BrowserDisplayMode;
   generatePoster: boolean;
   dryRun: boolean;
   keepFrames: boolean;
@@ -95,7 +97,12 @@ Options:
   -u, --url <url>        Override the "url" field in recording.json
   --base-url <origin>    Base origin for relative URLs (e.g. http://127.0.0.1:3000)
   --no-av1               Skip generating companion -av1.mp4 video
+  --raw-av1              Save Chrome's native VFR AV1 MP4 directly to the output
+                         path without ffmpeg (skips H.264 re-encode)
   --no-poster            Skip generating companion .avif poster image
+  --headful              Force a visible Chrome window (auto-enabled above 60 fps
+                         on GUI desktops for >60 Hz display VSync)
+  --headless             Force --headless=new even above 60 fps
   --dry-run              Validate JSON source(s) and resolved URLs without recording
   --keep-frames          Extract CFR PNG frames next to output video (debug)
   --capture-speed <n|auto>
@@ -113,6 +120,8 @@ function parseCliArgs(argv: string[]): CliArgs {
   const args: CliArgs = {
     files: [],
     encodeAv1: true,
+    rawAv1: false,
+    browserMode: "auto",
     generatePoster: true,
     dryRun: false,
     keepFrames: false,
@@ -146,6 +155,12 @@ function parseCliArgs(argv: string[]): CliArgs {
       args.encodeAv1 = false;
     } else if (arg === "--av1") {
       args.encodeAv1 = true;
+    } else if (arg === "--raw-av1") {
+      args.rawAv1 = true;
+    } else if (arg === "--headful") {
+      args.browserMode = "headful";
+    } else if (arg === "--headless") {
+      args.browserMode = "headless";
     } else if (arg === "--no-poster") {
       args.generatePoster = false;
     } else if (arg === "--dry-run") {
@@ -209,6 +224,17 @@ function parseCliArgs(argv: string[]): CliArgs {
     } else {
       args.files.push(arg);
     }
+  }
+
+  if (args.rawAv1 && args.keepFrames) {
+    throw new Error(
+      "--raw-av1 cannot be combined with --keep-frames (frame extraction requires ffmpeg)."
+    );
+  }
+  if (args.rawAv1 && typeof args.captureSpeed === "number" && args.captureSpeed < 1) {
+    throw new Error(
+      "--raw-av1 cannot be combined with --capture-speed < 1 (speed scaling requires ffmpeg)."
+    );
   }
 
   return args;
@@ -351,19 +377,24 @@ async function main(): Promise<void> {
   }
 
   const chromeBin = findChrome(args.chromePath);
-  const ffmpegBin = findFfmpeg(args.ffmpegPath);
-  const av1Encoder = args.encodeAv1 ? detectAv1Encoder(ffmpegBin) : null;
+  const ffmpegBin = args.rawAv1 ? null : findFfmpeg(args.ffmpegPath);
+  const av1Encoder =
+    !args.rawAv1 && args.encodeAv1 && ffmpegBin ? detectAv1Encoder(ffmpegBin) : null;
   const workerCount = Math.min(args.concurrency, jobs.length);
 
   if (args.verbosity === "verbose") {
-    const av1Info = !args.encodeAv1
-      ? ""
-      : av1Encoder
-        ? ` (AV1: ${av1Encoder})`
-        : " (AV1: unavailable)";
     console.log(`  ${palette.dim(`· Chrome: ${sanitizeTerminalText(chromeBin)}`)}`);
-    console.log(`  ${palette.dim(`· ffmpeg: ${sanitizeTerminalText(ffmpegBin)}${av1Info}`)}`);
-  } else if (args.verbosity !== "quiet" && args.encodeAv1 && !av1Encoder) {
+    if (args.rawAv1) {
+      console.log(`  ${palette.dim("· ffmpeg: skipped (--raw-av1)")}`);
+    } else if (ffmpegBin) {
+      const av1Info = !args.encodeAv1
+        ? ""
+        : av1Encoder
+          ? ` (AV1: ${av1Encoder})`
+          : " (AV1: unavailable)";
+      console.log(`  ${palette.dim(`· ffmpeg: ${sanitizeTerminalText(ffmpegBin)}${av1Info}`)}`);
+    }
+  } else if (args.verbosity !== "quiet" && !args.rawAv1 && args.encodeAv1 && !av1Encoder) {
     console.log(
       palette.dim("Note: AV1 encoder unavailable in ffmpeg; skipping -av1.mp4.")
     );
@@ -389,7 +420,9 @@ async function main(): Promise<void> {
           chromeBin,
           ffmpegBin,
           av1Encoder,
-          encodeAv1: args.encodeAv1 && Boolean(av1Encoder),
+          encodeAv1: !args.rawAv1 && args.encodeAv1 && Boolean(av1Encoder),
+          rawAv1: args.rawAv1,
+          browserMode: args.browserMode,
           generatePoster: args.generatePoster,
           keepFrames: args.keepFrames,
           captureSpeed: args.captureSpeed,

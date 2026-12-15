@@ -10,7 +10,7 @@ Reads the target `"url"` stored in each recording JSON (auto-converting CodePen 
 
 - **Node.js** 22 or newer
 - **Google Chrome 153+** or **Chromium 153+** (required for native CDP `Page.startScreenRecording`; auto-detected, or set `CHROME_BIN` / `--chrome`)
-- **`ffmpeg`** (auto-detected, or set `FFMPEG_BIN` / `--ffmpeg`)
+- **`ffmpeg`** (auto-detected, or set `FFMPEG_BIN` / `--ffmpeg`; optional when using `--raw-av1`)
 
 ## Installation
 
@@ -56,7 +56,10 @@ democorder recordings/*.recording.json -o ./out/ --concurrency 4
 | `-u, --url <url>` | Override `"url"` from `recording.json` (auto-converts CodePen 2.0 URLs to `*.codepen.dev`). |
 | `--base-url <origin>` | Origin to prepend when `recording.json` uses a relative `url` (e.g. `http://127.0.0.1:5173`). |
 | `--no-av1` | Skip companion `-av1.mp4` encode. |
+| `--raw-av1` | Save Chrome's native VFR AV1 MP4 directly to the output `.mp4` path without `ffmpeg` (skips H.264 re-encode; cannot be combined with `--capture-speed < 1` or `--keep-frames`). |
 | `--no-poster` | Skip companion `.avif` poster generation. |
+| `--headful` | Force a visible Chrome window (auto-enabled above 60 fps on GUI desktops for >60 Hz display VSync, e.g. 120 Hz ProMotion). |
+| `--headless` | Force `--headless=new` even when recording above 60 fps. |
 | `--dry-run` | Validate `recording.json` file(s) and resolved URLs without launching Chrome. |
 | `--keep-frames` | Extract CFR PNG frames next to output video for debugging. |
 | `--capture-speed <n\|auto>` | Capture speed factor (`0.1`–`1`, or `auto`, default: `1` real-time). Lower values (e.g. `0.5`) record slow-motion and speed back up to 1× during encode for ultra-heavy 3D/WebGL scenes; avoid `< 1` for demos using JS timers or `<video>`. |

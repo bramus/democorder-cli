@@ -58,6 +58,55 @@ export interface LaunchedChrome {
   pageWsUrl: string;
 }
 
+export type BrowserDisplayMode = "auto" | "headless" | "headful";
+
+export interface ResolvedHeadlessMode {
+  headless: boolean;
+  reason: "explicit" | "high-fps" | "default" | "no-gui-fallback";
+}
+
+/**
+ * Returns whether the host environment appears to have a GUI display server
+ * capable of running headful Chrome (always true on macOS/Windows; checks
+ * `DISPLAY` / `WAYLAND_DISPLAY` on Linux/Unix).
+ */
+export function hasGuiDisplay(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (platform === "darwin" || platform === "win32") return true;
+  return Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
+}
+
+/**
+ * Resolves whether Chrome should launch in `--headless=new` or headful mode.
+ *
+ * Headless Chrome drives `requestAnimationFrame` and Viz composition from a
+ * synthetic 60 Hz timer regardless of `Page.startScreenRecording.frameRate`.
+ * In `"auto"` mode, recordings above 60 fps switch to headful mode when a GUI
+ * display is available so Chrome locks onto the display's native VSync (e.g.
+ * 120 Hz ProMotion on macOS).
+ */
+export function resolveHeadlessMode(
+  mode: BrowserDisplayMode | undefined,
+  fps: number,
+  guiAvailable = hasGuiDisplay()
+): ResolvedHeadlessMode {
+  if (mode === "headless") {
+    return { headless: true, reason: "explicit" };
+  }
+  if (mode === "headful") {
+    return { headless: false, reason: "explicit" };
+  }
+  if (Number.isFinite(fps) && fps > 60) {
+    if (guiAvailable) {
+      return { headless: false, reason: "high-fps" };
+    }
+    return { headless: true, reason: "no-gui-fallback" };
+  }
+  return { headless: true, reason: "default" };
+}
+
 export function findChrome(explicitPath?: string | null): string {
   const override = explicitPath || process.env.CHROME_BIN;
   if (override) {
@@ -258,10 +307,12 @@ export async function createCdpSession(wsUrl: string): Promise<CdpSession> {
 export async function launchChrome(
   chromeBin: string,
   profileDir: string,
-  extraFlags: string[] = []
+  extraFlags: string[] = [],
+  options: { headless?: boolean } = {}
 ): Promise<LaunchedChrome> {
+  const headless = options.headless !== false;
   const args = [
-    "--headless=new",
+    ...(headless ? ["--headless=new"] : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--password-store=basic",
@@ -270,6 +321,7 @@ export async function launchChrome(
     "--mute-audio",
     "--autoplay-policy=no-user-gesture-required",
     "--enable-experimental-web-platform-features",
+    "--enable-gpu-rasterization",
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",

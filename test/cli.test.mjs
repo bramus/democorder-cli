@@ -12,8 +12,10 @@ import {
   assertSupportedChromeVersion,
   findChrome,
   formatBrowserLabel,
+  hasGuiDisplay,
   MIN_CHROME_MAJOR_VERSION,
   parseChromeMajorVersion,
+  resolveHeadlessMode,
 } from "../dist/cli/cdp.js";
 import { buildCfrFilterPrefix, findFfmpeg } from "../dist/cli/encode.js";
 import {
@@ -1130,5 +1132,102 @@ describe("democorder remote URL support", () => {
       Math.abs(dejitterFrames.length - naiveFrames.length) <= 2,
       `De-jittered frame count (${dejitterFrames.length}) should match wall-clock frame count (${naiveFrames.length})`
     );
+  });
+
+  it("switches to headful mode above 60 fps when a GUI display is available and respects explicit overrides", () => {
+    assert.equal(hasGuiDisplay("darwin", {}), true);
+    assert.equal(hasGuiDisplay("win32", {}), true);
+    assert.equal(hasGuiDisplay("linux", {}), false);
+    assert.equal(hasGuiDisplay("linux", { DISPLAY: ":0" }), true);
+    assert.equal(hasGuiDisplay("linux", { WAYLAND_DISPLAY: "wayland-0" }), true);
+
+    assert.deepEqual(resolveHeadlessMode("auto", 60, true), {
+      headless: true,
+      reason: "default",
+    });
+    assert.deepEqual(resolveHeadlessMode("auto", 120, true), {
+      headless: false,
+      reason: "high-fps",
+    });
+    assert.deepEqual(resolveHeadlessMode("auto", 120, false), {
+      headless: true,
+      reason: "no-gui-fallback",
+    });
+    assert.deepEqual(resolveHeadlessMode("headful", 30, true), {
+      headless: false,
+      reason: "explicit",
+    });
+    assert.deepEqual(resolveHeadlessMode("headless", 120, true), {
+      headless: true,
+      reason: "explicit",
+    });
+  });
+
+  it("validates --raw-av1 flag incompatibilities in CLI", async () => {
+    const recPath = path.join(tmpDir, "raw-av1-flag-check.recording.json");
+    await fsp.writeFile(recPath, JSON.stringify(SAMPLE_RECORDING), "utf8");
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [CLI_BIN, "--raw-av1", "--keep-frames", recPath]),
+      /--raw-av1 cannot be combined with --keep-frames/
+    );
+
+    await assert.rejects(
+      execFileAsync(process.execPath, [CLI_BIN, "--raw-av1", "--capture-speed", "0.5", recPath]),
+      /--raw-av1 cannot be combined with --capture-speed < 1/
+    );
+
+    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, "--help"]);
+    assert.match(stdout, /--raw-av1/);
+    assert.match(stdout, /--headful/);
+    assert.match(stdout, /--headless/);
+  });
+
+  it("saves Chrome native AV1 MP4 and AVIF poster directly with --raw-av1 without ffmpeg", async (t) => {
+    let chromeBin;
+    try {
+      chromeBin = findChrome();
+    } catch {
+      t.skip("Chrome 153+ not available in this environment");
+      return;
+    }
+
+    const rawJson = path.join(tmpDir, "raw-av1-test.recording.json");
+    await fsp.writeFile(
+      rawJson,
+      JSON.stringify({
+        url: `${baseUrl}/scroll-test.html`,
+        fps: 60,
+        viewport: { width: 640, height: 360 },
+        dpr: 1,
+        waitBeforeStart: 0,
+        steps: [{ action: "scroll", axis: "vertical", by: 400, duration: 250 }],
+      }),
+      "utf8"
+    );
+
+    const rawOut = buildPathsInDir(tmpDir, "raw-av1-direct");
+    await recordJob(
+      {
+        jsonPath: rawJson,
+        ...rawOut,
+        label: "raw-av1-test.recording.json",
+      },
+      {
+        chromeBin,
+        ffmpegBin: null,
+        av1Encoder: null,
+        encodeAv1: false,
+        rawAv1: true,
+        generatePoster: true,
+        keepFrames: false,
+      }
+    );
+
+    const mp4Stat = await fsp.stat(rawOut.mp4Path);
+    assert.ok(mp4Stat.size > 0, "Should write native AV1 MP4 directly to mp4Path");
+    const posterStat = await fsp.stat(rawOut.posterPath);
+    assert.ok(posterStat.size > 0, "Should still generate AVIF poster via sharp without ffmpeg");
+    await assert.rejects(fsp.stat(rawOut.av1Path), /ENOENT/, "Should not create duplicate -av1.mp4 in --raw-av1 mode");
   });
 });
