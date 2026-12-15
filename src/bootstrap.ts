@@ -102,27 +102,61 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
 
     function runRafAnimation(durationMs, easingName, onFrame) {
       const ease = EASINGS[easingName] || EASINGS.easeInOutCubic;
-      const dur = Math.max(1, Number(durationMs) || 1);
+      const dur = Math.max(0, Number(durationMs) || 0);
+      if (dur <= 0) {
+        onFrame(1, 1);
+        return Promise.resolve();
+      }
       return new Promise((resolve) => {
-        const start = performance.now();
+        let startWall = performance.now();
+        let startRafTs = null;
+        let maxElapsed = 0;
         let finished = false;
+        let rafId = 0;
         let timerId = 0;
-        const step = () => {
+        const cancelPending = () => {
+          if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+          if (timerId) {
+            clearTimeout(timerId);
+            timerId = 0;
+          }
+        };
+        const tick = (rafTs, fromRaf) => {
           if (finished) return;
-          clearTimeout(timerId);
-          const elapsed = performance.now() - start;
+          cancelPending();
+          let elapsed;
+          if (fromRaf && typeof rafTs === "number" && Number.isFinite(rafTs)) {
+            if (startRafTs === null) {
+              startRafTs = rafTs;
+              startWall = performance.now();
+            }
+            // Chrome scales rAF timestamps by Animation.setPlaybackRate(CAPTURE_SPEED).
+            elapsed = Math.max(0, rafTs - startRafTs) / CAPTURE_SPEED;
+          } else {
+            elapsed = Math.max(0, performance.now() - startWall);
+          }
+          if (elapsed < maxElapsed) {
+            elapsed = maxElapsed;
+          } else {
+            maxElapsed = elapsed;
+          }
           const rawT = Math.min(1, elapsed / dur);
           onFrame(ease(rawT), rawT);
           if (rawT >= 1) {
             finished = true;
             resolve();
           } else {
-            timerId = setTimeout(step, 50);
-            requestAnimationFrame(step);
+            rafId = requestAnimationFrame(onRaf);
+            timerId = setTimeout(onFallback, 64);
           }
         };
-        timerId = setTimeout(step, 50);
-        requestAnimationFrame(step);
+        const onRaf = (ts) => tick(ts, true);
+        const onFallback = () => tick(null, false);
+        rafId = requestAnimationFrame(onRaf);
+        timerId = setTimeout(onFallback, 64);
       });
     }
 
@@ -1499,8 +1533,11 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         const m = getScrollMetrics(targetSelector, frameSelector, axis);
         if (!m || m.maxRange === 0) return Promise.resolve(false);
         const { el, win, isRoot, isHorizontal, maxRange } = m;
-        return runRafAnimation(durationMs, easingName, (t) => {
+        let lastPos = startPos;
+        return runRafAnimation(durationMs, easingName, (t, rawT) => {
           const clamped = Math.max(0, Math.min(maxRange, startPos + (endPos - startPos) * t));
+          if (rawT < 1 && Math.abs(clamped - lastPos) < 0.001) return;
+          lastPos = clamped;
           if (isHorizontal) {
             if (isRoot) win.scrollTo({ left: clamped, behavior: "instant" });
             else el.scrollTo({ left: clamped, behavior: "instant" });
@@ -1518,9 +1555,16 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
         const isRoot = isRootEl(el, doc);
         const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
         const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
-        return runRafAnimation(durationMs, easingName, (t) => {
+        let lastLeft = startX;
+        let lastTop = startY;
+        return runRafAnimation(durationMs, easingName, (t, rawT) => {
           const left = Math.max(0, Math.min(maxX, startX + (endX - startX) * t));
           const top = Math.max(0, Math.min(maxY, startY + (endY - startY) * t));
+          if (rawT < 1 && Math.abs(left - lastLeft) < 0.001 && Math.abs(top - lastTop) < 0.001) {
+            return;
+          }
+          lastLeft = left;
+          lastTop = top;
           if (isRoot) {
             win.scrollTo({ left, top, behavior: "instant" });
           } else if (typeof el.scrollTo === "function") {
@@ -1659,16 +1703,33 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
             )
           );
         }
-        for (const img of document.querySelectorAll("img")) {
-          if (!img.complete) {
-            await Promise.race([
-              new Promise((r) => {
-                img.addEventListener("load", r, { once: true });
-                img.addEventListener("error", r, { once: true });
-              }),
-              new Promise((r) => setTimeout(r, 2500)),
-            ]);
+        const pendingImgs = Array.from(document.querySelectorAll("img")).filter((img) => {
+          if (img.complete) return false;
+          if (img.loading === "lazy") {
+            try {
+              const r = img.getBoundingClientRect();
+              const nearViewport =
+                r.bottom >= -200 &&
+                r.top <= (window.innerHeight || 1080) + 200 &&
+                r.right >= -200 &&
+                r.left <= (window.innerWidth || 1920) + 200;
+              if (!nearViewport) return false;
+            } catch {}
           }
+          return true;
+        });
+        if (pendingImgs.length > 0) {
+          await Promise.all(
+            pendingImgs.map((img) =>
+              Promise.race([
+                new Promise((r) => {
+                  img.addEventListener("load", r, { once: true });
+                  img.addEventListener("error", r, { once: true });
+                }),
+                new Promise((r) => setTimeout(r, 2500)),
+              ])
+            )
+          );
         }
         if (customWaitFor) {
           const deadline = Date.now() + 8000;

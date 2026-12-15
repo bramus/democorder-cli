@@ -171,7 +171,9 @@ export async function extractFramesFromVideo(
     opts.captureSpeed > 0 && opts.captureSpeed < 1
       ? `setpts=${opts.captureSpeed}*PTS,`
       : "";
-  const vf = `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos`;
+  // Apply `fps` right after `setpts` so CFR resampling derives frame spans from
+  // scaled PTS rather than stale unscaled VFR packet durations after idle holds.
+  const vf = `${speedFilter}fps=${opts.fps},scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos`;
   const framePattern = path.join(opts.framesDir, "frame_%04d.png");
 
   const args = [
@@ -288,6 +290,9 @@ export async function encodeMediaOutputs(
     opts.captureSpeed > 0 && opts.captureSpeed < 1
       ? `setpts=${opts.captureSpeed}*PTS,`
       : "";
+  // Apply `fps` right after `setpts` (and before `scale`) so CFR resampling derives
+  // frame spans from scaled PTS rather than stale unscaled VFR packet durations.
+  const cfrPrefix = `${speedFilter}fps=${opts.fps},`;
   const srgbColorTags = [
     "-color_primaries",
     "bt709",
@@ -299,11 +304,11 @@ export async function encodeMediaOutputs(
     "tv",
   ];
   const h264Vf =
-    `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
+    `${cfrPrefix}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
     "format=yuv420p," +
     "setparams=color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709:range=tv";
   const av1Vf =
-    `${speedFilter}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
+    `${cfrPrefix}scale=${opts.outputWidth}:${opts.outputHeight}:flags=lanczos:out_color_matrix=bt709:out_range=tv,` +
     "format=yuv420p10le," +
     "setparams=color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709:range=tv";
 

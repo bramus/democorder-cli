@@ -199,6 +199,33 @@ describe("democorder remote URL support", () => {
 </html>`);
         return;
       }
+      if (url.pathname === "/scroll-test.html") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Scroll Smoothness Test</title>
+  <style>
+    html, body { margin: 0; padding: 0; }
+    .spacer { height: 5000px; background: linear-gradient(#fff, #1b74e7); }
+  </style>
+</head>
+<body>
+  <div class="spacer"></div>
+  <img src="/slow-lazy.png" loading="lazy" width="100" height="100" style="position:absolute; top:4500px;">
+  <script>
+    window.__overlayToggles = 0;
+    document.addEventListener("toggle", (ev) => {
+      if (ev.target && ev.target.id === "__record_overlay") {
+        window.__overlayToggles += 1;
+      }
+    }, true);
+  </script>
+</body>
+</html>`);
+        return;
+      }
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("Not found");
     });
@@ -911,5 +938,82 @@ describe("democorder remote URL support", () => {
     );
     const prefStat = await fsp.stat(prefOut.mp4Path);
     assert.ok(prefStat.size > 0, "Should produce output MP4 for preference steps");
+  });
+
+  it("scrolls smoothly with VSync rAF timing without per-frame overlay popover thrash or lazy-image stalls", async (t) => {
+    let chromeBin;
+    let ffmpegBin;
+    try {
+      chromeBin = findChrome();
+      ffmpegBin = findFfmpeg();
+    } catch {
+      t.skip("Chrome 153+ or ffmpeg not available in this environment");
+      return;
+    }
+
+    const scrollJson = path.join(tmpDir, "scroll-smooth.recording.json");
+    await fsp.writeFile(
+      scrollJson,
+      JSON.stringify({
+        url: `${baseUrl}/scroll-test.html`,
+        fps: 60,
+        viewport: { width: 640, height: 360 },
+        dpr: 1,
+        scrollbar: true,
+        waitBeforeStart: 0,
+        steps: [
+          { action: "scroll", axis: "vertical", by: 1200, duration: 500, easing: "easeInOutQuad" },
+          {
+            action: "eval",
+            expression: `(() => {
+              if (Math.abs(window.scrollY - 1200) > 1) {
+                throw new Error("Expected scrollY near 1200, got " + window.scrollY);
+              }
+              // Overlay should promote at most a couple times (initial mount + pill first show), NOT every scroll frame (~30x)
+              if (window.__overlayToggles > 4) {
+                throw new Error("Excessive overlay top-layer toggles during scroll: " + window.__overlayToggles);
+              }
+              return true;
+            })()`,
+          },
+          { action: "scroll", axis: "vertical", to: "0%", duration: 400, easing: "easeOutCubic" },
+          {
+            action: "eval",
+            expression: `(() => {
+              if (window.scrollY !== 0) {
+                throw new Error("Expected scrollY === 0 after return scroll, got " + window.scrollY);
+              }
+              return true;
+            })()`,
+          },
+        ],
+      }),
+      "utf8"
+    );
+
+    const scrollOut = buildPathsInDir(tmpDir, "scroll-smooth");
+    const t0 = performance.now();
+    await recordJob(
+      {
+        jsonPath: scrollJson,
+        ...scrollOut,
+        label: "scroll-smooth.recording.json",
+      },
+      {
+        chromeBin,
+        ffmpegBin,
+        av1Encoder: null,
+        encodeAv1: false,
+        generatePoster: false,
+        keepFrames: false,
+        captureSpeed: 0.5,
+      }
+    );
+    const elapsedMs = performance.now() - t0;
+    const stat = await fsp.stat(scrollOut.mp4Path);
+    assert.ok(stat.size > 0, "Should produce output MP4 for smooth scroll test");
+    // At 0.5x captureSpeed, 900ms of scroll should take ~1.8s recording (+ launch/encode overhead),
+    // definitely well under 15s (would double-scale + stall on lazy image if broken).
+    assert.ok(elapsedMs < 15000, `Scroll recording took unexpectedly long: ${Math.round(elapsedMs)}ms`);
   });
 });
