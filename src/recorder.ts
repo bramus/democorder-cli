@@ -74,6 +74,7 @@ import {
   savePosterImage,
   type Av1Encoder,
 } from "./encode.js";
+import { patchFragmentedMp4TimestampsFile } from "./mp4-timestamps.js";
 import {
   createNoopJobProgressReporter,
   formatDisplayPath,
@@ -2565,6 +2566,15 @@ export async function recordJob(
 
     cdp.ws.close();
     chrome.kill("SIGTERM");
+
+    const patchStats = await patchFragmentedMp4TimestampsFile(rawCapturePath, fps).catch(
+      () => null
+    );
+    if (patchStats?.patched) {
+      progress.onInfo(
+        `Normalized MP4 timestamps (${patchStats.modifiedDurations} sample durations, ${patchStats.modifiedFragments} fragments)`
+      );
+    }
 
     const totalOutputFrames = Math.max(1, Math.round(totalDurationSec * fps));
     const durationSec = (totalOutputFrames / fps).toFixed(1);

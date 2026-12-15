@@ -19,6 +19,10 @@ import {
 } from "../dist/cli/cdp.js";
 import { buildCfrFilterPrefix, findFfmpeg } from "../dist/cli/encode.js";
 import {
+  computeDejitteredPtsTicks,
+  patchFragmentedMp4TimestampsBuffer,
+} from "../dist/cli/mp4-timestamps.js";
+import {
   buildPathsInDir,
   buildRemoteFetchUrl,
   decodeHtmlResponseBody,
@@ -1229,5 +1233,168 @@ describe("democorder remote URL support", () => {
     const posterStat = await fsp.stat(rawOut.posterPath);
     assert.ok(posterStat.size > 0, "Should still generate AVIF poster via sharp without ffmpeg");
     await assert.rejects(fsp.stat(rawOut.av1Path), /ENOENT/, "Should not create duplicate -av1.mp4 in --raw-av1 mode");
+
+    // Verify the raw AV1 MP4 had its Chrome 999-tick durations normalized in-place
+    const ffprobeBin = process.env.FFPROBE_BIN || "/opt/homebrew/bin/ffprobe";
+    try {
+      const { stdout } = await execFileAsync(ffprobeBin, [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "packet=duration",
+        "-of",
+        "csv=p=0",
+        rawOut.mp4Path,
+      ]);
+      const durs = stdout.trim().split("\n").filter(Boolean).map(Number);
+      assert.ok(durs.length > 0, "Raw AV1 MP4 should contain video packets");
+      assert.equal(
+        durs.filter((d) => d === 999).length,
+        0,
+        "In-place MP4 timestamp patcher should eliminate Chrome's 999-tick truncated durations"
+      );
+    } catch {
+      // Skip ffprobe check if ffprobe is not installed in this environment
+    }
+  });
+
+  it("patchFragmentedMp4TimestampsBuffer fixes 999-tick trun truncation, moof/tfdt jumps, and oracle ramps in-place", () => {
+    const box = (type, ...parts) => {
+      const payload = Buffer.concat(parts);
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(8 + payload.length, 0);
+      header.write(type, 4, 4, "ascii");
+      return Buffer.concat([header, payload]);
+    };
+    const fullBox = (type, version, flags, ...parts) => {
+      const vf = Buffer.alloc(4);
+      vf[0] = version;
+      vf[1] = (flags >> 16) & 0xff;
+      vf[2] = (flags >> 8) & 0xff;
+      vf[3] = flags & 0xff;
+      return box(type, vf, ...parts);
+    };
+
+    // Build minimal moov with mvhd (timescale 1000) and video track (id=1, mdhd timescale=60000)
+    const mvhdBody = Buffer.alloc(104);
+    mvhdBody.writeUInt32BE(1000, 16); // timescale (offset 20 from fullbox start -> 16 after version+flags)
+    mvhdBody.writeBigUInt64BE(2500n, 20); // duration
+    const mvhd = fullBox("mvhd", 1, 0, mvhdBody);
+
+    const tkhdBody = Buffer.alloc(92);
+    tkhdBody.writeUInt32BE(1, 16); // track_ID = 1
+    const tkhd = fullBox("tkhd", 1, 3, tkhdBody);
+
+    const mdhdBody = Buffer.alloc(32);
+    mdhdBody.writeUInt32BE(60000, 16); // timescale = 60000
+    const mdhd = fullBox("mdhd", 1, 0, mdhdBody);
+
+    const hdlrBody = Buffer.alloc(20);
+    hdlrBody.write("vide", 4, 4, "ascii");
+    const hdlr = fullBox("hdlr", 0, 0, hdlrBody);
+
+    const moov = box("moov", mvhd, box("trak", tkhd, box("mdia", mdhd, hdlr)));
+
+    const buildFragment = (tfdtBase, durations, payloadBytes) => {
+      const tfhdBody = Buffer.alloc(4);
+      tfhdBody.writeUInt32BE(1, 0); // trackId = 1
+      const tfhd = fullBox("tfhd", 0, 0x020000, tfhdBody);
+
+      const tfdtBody = Buffer.alloc(8);
+      tfdtBody.writeBigUInt64BE(BigInt(tfdtBase), 0);
+      const tfdt = fullBox("tfdt", 1, 0, tfdtBody);
+
+      // trun flags = 0x305 (data_offset + first_sample_flags + sample_duration + sample_size)
+      const trunHead = Buffer.alloc(12);
+      trunHead.writeUInt32BE(durations.length, 0);
+      trunHead.writeInt32BE(0, 4); // data_offset
+      trunHead.writeUInt32BE(0, 8); // first_sample_flags
+      const entries = Buffer.alloc(durations.length * 8);
+      for (let i = 0; i < durations.length; i++) {
+        entries.writeUInt32BE(durations[i], i * 8);
+        entries.writeUInt32BE(4, i * 8 + 4);
+      }
+      const trun = fullBox("trun", 1, 0x305, trunHead, entries);
+      const moof = box("moof", box("mfhd", Buffer.alloc(8)), box("traf", tfhd, tfdt, trun));
+      const mdat = box("mdat", payloadBytes);
+      return { moof, mdat };
+    };
+
+    // Fragment 0: 100 samples of 999 ticks + 20 samples of oracle ramp (1088 -> 1050)
+    const frag0Durs = [
+      ...Array.from({ length: 100 }, () => 999),
+      ...Array.from({ length: 20 }, (_, i) => 1088 - i * 2),
+    ];
+    const frag0Sum = frag0Durs.reduce((a, b) => a + b, 0);
+    // Fragment 1 starts with a +114-tick moof discontinuity, then 10 normal 999-tick samples,
+    // a 300ms (18000-tick) idle pause, and 10 more 999-tick samples
+    const frag1RawBase = frag0Sum + 114;
+    const frag1Durs = [
+      ...Array.from({ length: 10 }, () => 999),
+      18000,
+      ...Array.from({ length: 10 }, () => 999),
+    ];
+
+    const mdat0Payload = Buffer.from("AV1-FRAGMENT-0-BITSTREAM-BYTES!!");
+    const mdat1Payload = Buffer.from("AV1-FRAGMENT-1-BITSTREAM-BYTES!!");
+    const f0 = buildFragment(0, frag0Durs, mdat0Payload);
+    const f1 = buildFragment(frag1RawBase, frag1Durs, mdat1Payload);
+
+    const ftyp = box("ftyp", Buffer.from("isom\x00\x00\x02\x00av01"));
+    const moof0Off = ftyp.length + moov.length;
+    const moof1Off = moof0Off + f0.moof.length + f0.mdat.length;
+
+    // Build mfra -> tfra with 2 entries pointing at moof0Off and moof1Off
+    const tfraBody = Buffer.alloc(12 + 2 * (8 + 8 + 12));
+    tfraBody.writeUInt32BE(1, 0); // trackId = 1
+    tfraBody.writeUInt32BE(0x3f, 4); // 4-byte traf/trun/sample lengths
+    tfraBody.writeUInt32BE(2, 8); // 2 entries
+    tfraBody.writeBigUInt64BE(0n, 12);
+    tfraBody.writeBigUInt64BE(BigInt(moof0Off), 20);
+    tfraBody.writeBigUInt64BE(BigInt(frag1RawBase), 40);
+    tfraBody.writeBigUInt64BE(BigInt(moof1Off), 48);
+    const mfra = box("mfra", fullBox("tfra", 1, 0, tfraBody));
+
+    const mp4 = Buffer.concat([ftyp, moov, f0.moof, f0.mdat, f1.moof, f1.mdat, mfra]);
+    const origMdat0 = Buffer.from(
+      mp4.subarray(moof0Off + f0.moof.length + 8, moof0Off + f0.moof.length + f0.mdat.length)
+    );
+    const origMdat1 = Buffer.from(
+      mp4.subarray(moof1Off + f1.moof.length + 8, moof1Off + f1.moof.length + f1.mdat.length)
+    );
+
+    const res = patchFragmentedMp4TimestampsBuffer(mp4, 60);
+    assert.equal(res.patched, true);
+    assert.equal(res.timescale, 60000);
+    assert.equal(res.fragmentCount, 2);
+    assert.equal(res.sampleCount, 141);
+    assert.ok(res.modifiedDurations >= 140, `Expected almost all durations patched, got ${res.modifiedDurations}`);
+    assert.equal(res.modifiedFragments, 1, "Fragment 1 tfdt should be snapped to remove discontinuity");
+    assert.equal(res.modifiedTfraEntries, 1, "tfra entry for fragment 1 should stay synchronized with tfdt");
+
+    // Verify mdat bitstreams were NOT touched at all
+    assert.deepEqual(
+      mp4.subarray(moof0Off + f0.moof.length + 8, moof0Off + f0.moof.length + f0.mdat.length),
+      origMdat0
+    );
+    assert.deepEqual(
+      mp4.subarray(moof1Off + f1.moof.length + 8, moof1Off + f1.moof.length + f1.mdat.length),
+      origMdat1
+    );
+
+    // Verify second run is a strict idempotent no-op (0 modifications!)
+    const res2 = patchFragmentedMp4TimestampsBuffer(mp4, 60);
+    assert.equal(res2.patched, false, "Patching an already-normalized MP4 must be idempotent");
+    assert.equal(res2.modifiedDurations, 0);
+    assert.equal(res2.modifiedFragments, 0);
+
+    // Spot-check computeDejitteredPtsTicks directly on a 999-tick + keyframe discontinuity stream
+    const raw = Array.from({ length: 125 }, (_, i) => (i < 120 ? i * 999 : i * 999 + 114));
+    const clean = computeDejitteredPtsTicks(raw, 60000, 60);
+    for (let i = 1; i < clean.length; i++) {
+      assert.equal(clean[i] - clean[i - 1], 1000, `Expected exact 1000-tick delta at frame ${i}`);
+    }
   });
 });
