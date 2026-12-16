@@ -26,8 +26,10 @@ import {
   buildPathsInDir,
   buildRemoteFetchUrl,
   decodeHtmlResponseBody,
+  detectScreenRecordingServiceFailure,
   drainScreenRecordingStream,
   extractHtmlCharset,
+  formatScreenRecordingAbortedError,
   isHtmlContentType,
   loadRecordingJsonFile,
   recordJob,
@@ -1396,5 +1398,107 @@ describe("democorder remote URL support", () => {
     for (let i = 1; i < clean.length; i++) {
       assert.equal(clean[i] - clean[i - 1], 1000, `Expected exact 1000-tick delta at frame ${i}`);
     }
+  });
+
+  it("detects Chrome DevToolsMediaEncodingService Mojo failures and formats actionable CLI errors", () => {
+    assert.equal(detectScreenRecordingServiceFailure([]), null);
+    assert.equal(
+      detectScreenRecordingServiceFailure([
+        "DevTools listening on ws://127.0.0.1:12345/devtools/browser/abc",
+        "[123:456:ERROR:mojo/public/cpp/bindings/lib/validation_errors.cc:137] Invalid message: VALIDATION_ERROR_DESERIALIZATION_FAILED",
+        "[123:456:ERROR:mojo/public/cpp/bindings/lib/interface_endpoint_client.cc:657] Message 1 rejected by interface other.mojom.UnrelatedService",
+      ]),
+      null
+    );
+
+    const shmemDiag = detectScreenRecordingServiceFailure([
+      "[98457:2987623:1216/203312.995433:ERROR:mojo/public/cpp/bindings/lib/validation_errors.cc:137] Invalid message: VALIDATION_ERROR_DESERIALIZATION_FAILED",
+      "[98457:2987623:1216/203312.995776:ERROR:mojo/public/cpp/bindings/lib/interface_endpoint_client.cc:657] Message 2049615731 rejected by interface devtools_media_encoding_service.mojom.DevToolsMediaEncodingService",
+    ]);
+    assert.equal(shmemDiag?.cause, "shmem-deserialization");
+    assert.equal(shmemDiag?.matchedLines.length, 2);
+
+    const shmemMsg = formatScreenRecordingAbortedError(shmemDiag, {
+      outputWidth: 3960,
+      outputHeight: 2160,
+      dpr: 2,
+      fps: 120,
+      headless: false,
+      captureSpeed: 1,
+      elapsedSec: 12.24,
+    });
+    assert.match(shmemMsg, /DevToolsMediaEncodingService/);
+    assert.match(shmemMsg, /shared-memory mappings/);
+    assert.match(shmemMsg, /~12\.2s into 3960×2160 @ 120 fps/);
+    assert.match(shmemMsg, /lowering "dpr" to 1/);
+    assert.match(shmemMsg, /lowering "fps" to 60/);
+    assert.match(shmemMsg, /passing --headless/);
+    assert.doesNotMatch(shmemMsg, /--capture-speed/);
+
+    const slowedMsg = formatScreenRecordingAbortedError(shmemDiag, {
+      outputWidth: 3960,
+      outputHeight: 2160,
+      dpr: 2,
+      fps: 120,
+      headless: false,
+      captureSpeed: 0.5,
+      elapsedSec: 11.0,
+    });
+    assert.match(slowedMsg, /--capture-speed < 1 does not reduce Chrome's capture rate/);
+
+    const dpr1Msg = formatScreenRecordingAbortedError(shmemDiag, {
+      outputWidth: 3840,
+      outputHeight: 2160,
+      dpr: 1,
+      fps: 60,
+      headless: true,
+      captureSpeed: 1,
+    });
+    assert.match(dpr1Msg, /reducing the viewport size/);
+    assert.doesNotMatch(dpr1Msg, /lowering "dpr" to 1/);
+    assert.doesNotMatch(dpr1Msg, /passing --headless/);
+
+    const otherRejected = detectScreenRecordingServiceFailure([
+      "[123:456:ERROR:mojo/public/cpp/bindings/lib/interface_endpoint_client.cc:657] Message 42 rejected by interface devtools_media_encoding_service.mojom.DevToolsMediaEncodingService",
+    ]);
+    assert.equal(otherRejected?.cause, "encoding-service-rejected");
+    const otherMsg = formatScreenRecordingAbortedError(otherRejected, {
+      outputWidth: 1920,
+      outputHeight: 1080,
+      dpr: 1,
+      fps: 60,
+      headless: true,
+      captureSpeed: 1,
+      elapsedSec: 4.5,
+    });
+    assert.match(otherMsg, /terminated mid-recording/);
+    assert.match(otherMsg, /reducing the recording resolution or frame rate/);
+
+    const fallbackHigh = formatScreenRecordingAbortedError(
+      { cause: "no-active-recording", matchedLines: [] },
+      {
+        outputWidth: 3960,
+        outputHeight: 2160,
+        dpr: 2,
+        fps: 120,
+        headless: false,
+        captureSpeed: 1,
+      }
+    );
+    assert.match(fallbackHigh, /No active screen recording/);
+    assert.match(fallbackHigh, /lowering "dpr" to 1/);
+
+    const fallbackLow = formatScreenRecordingAbortedError(
+      { cause: "no-active-recording", matchedLines: [] },
+      {
+        outputWidth: 800,
+        outputHeight: 600,
+        dpr: 1,
+        fps: 30,
+        headless: true,
+        captureSpeed: 1,
+      }
+    );
+    assert.match(fallbackLow, /exited unexpectedly mid-recording/);
   });
 });

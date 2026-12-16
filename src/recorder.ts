@@ -154,6 +154,137 @@ export async function drainScreenRecordingStream(
   return totalBytes;
 }
 
+export type ScreenRecordingAbortCause =
+  | "shmem-deserialization"
+  | "encoding-service-rejected"
+  | "no-active-recording";
+
+export interface ScreenRecordingAbortDiagnosis {
+  cause: ScreenRecordingAbortCause;
+  matchedLines: string[];
+}
+
+export interface ScreenRecordingAbortContext {
+  outputWidth: number;
+  outputHeight: number;
+  dpr: number;
+  fps: number;
+  headless: boolean;
+  captureSpeed: number;
+  elapsedSec?: number;
+  originalError?: string;
+}
+
+const DMES_INTERFACE_RE =
+  /devtools_media_encoding_service\.mojom\.DevToolsMediaEncodingService/i;
+const MOJO_REJECTED_RE = /rejected by interface|VALIDATION_ERROR_/i;
+const MOJO_DESER_FAILED_RE = /VALIDATION_ERROR_DESERIALIZATION_FAILED/i;
+
+/**
+ * Inspects Chrome `stderr` lines emitted during an active `Page.startScreenRecording`
+ * session to detect premature termination of Chrome's `DevToolsMediaEncodingService`
+ * utility process (most commonly Mojo `VALIDATION_ERROR_DESERIALIZATION_FAILED`
+ * when unbounded `VideoFrame` shared-memory mappings exhaust `vm_map`).
+ */
+export function detectScreenRecordingServiceFailure(
+  stderrLines: readonly string[]
+): ScreenRecordingAbortDiagnosis | null {
+  const dmesLines = stderrLines.filter(
+    (line) => DMES_INTERFACE_RE.test(line) && MOJO_REJECTED_RE.test(line)
+  );
+  if (dmesLines.length === 0) {
+    return null;
+  }
+
+  const deserLines = stderrLines.filter((line) => MOJO_DESER_FAILED_RE.test(line));
+  if (deserLines.length > 0) {
+    return {
+      cause: "shmem-deserialization",
+      matchedLines: [...deserLines.slice(-2), ...dmesLines.slice(-2)],
+    };
+  }
+
+  return {
+    cause: "encoding-service-rejected",
+    matchedLines: dmesLines.slice(-2),
+  };
+}
+
+function formatSuggestionList(items: readonly string[]): string {
+  if (items.length === 0) return "";
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} or ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, or ${items[items.length - 1]}`;
+}
+
+/**
+ * Formats an actionable error message when Chrome's native screen recorder
+ * aborts mid-recording (either detected live from Chrome `stderr` or surfaced
+ * later as `CDP -32000: No active screen recording` on `Page.stopScreenRecording`).
+ */
+export function formatScreenRecordingAbortedError(
+  diagnosis: ScreenRecordingAbortDiagnosis,
+  ctx: ScreenRecordingAbortContext
+): string {
+  const dims = `${ctx.outputWidth}×${ctx.outputHeight}`;
+  const timing =
+    typeof ctx.elapsedSec === "number" && Number.isFinite(ctx.elapsedSec) && ctx.elapsedSec > 0
+      ? `~${ctx.elapsedSec.toFixed(1)}s into `
+      : "";
+  const isHighThroughput =
+    ctx.outputWidth * ctx.outputHeight >= 2560 * 1440 || ctx.fps > 60;
+
+  const suggestions: string[] = [];
+  if (ctx.dpr > 1) {
+    suggestions.push('lowering "dpr" to 1');
+  }
+  if (ctx.fps > 60) {
+    suggestions.push('lowering "fps" to 60');
+    if (!ctx.headless) {
+      suggestions.push("passing --headless");
+    }
+  }
+  if (ctx.dpr <= 1 && ctx.outputWidth * ctx.outputHeight >= 2560 * 1440) {
+    suggestions.push("reducing the viewport size");
+  }
+  if (suggestions.length === 0) {
+    suggestions.push("reducing the recording resolution or frame rate");
+  }
+  const suggestionText = `Try ${formatSuggestionList(suggestions)}.`;
+  const speedNote =
+    ctx.captureSpeed < 1 && !ctx.headless && ctx.fps > 60
+      ? " (Note: --capture-speed < 1 does not reduce Chrome's capture rate on >60 Hz displays.)"
+      : "";
+
+  if (diagnosis.cause === "shmem-deserialization") {
+    return (
+      `Chrome's screen recording encoder (DevToolsMediaEncodingService) ran out of shared-memory mappings and aborted mid-recording ` +
+      `(${timing}${dims} @ ${ctx.fps} fps — known Chrome bug where the AV1 encoder queue grows unboundedly when capture outpaces CPU encoding). ` +
+      `${suggestionText}${speedNote}`
+    );
+  }
+
+  if (diagnosis.cause === "encoding-service-rejected") {
+    return (
+      `Chrome's screen recording encoder (DevToolsMediaEncodingService) terminated mid-recording ` +
+      `(${timing}${dims} @ ${ctx.fps} fps). ${suggestionText}${speedNote}`
+    );
+  }
+
+  if (isHighThroughput) {
+    return (
+      `Chrome stopped the screen recording prematurely (CDP -32000: No active screen recording) during ${dims} @ ${ctx.fps} fps capture — ` +
+      `Chrome's AV1 encoding service likely fell behind and exhausted shared memory or exited mid-recording. ` +
+      `${suggestionText}${speedNote}`
+    );
+  }
+
+  return (
+    `Chrome stopped the screen recording prematurely (CDP -32000: No active screen recording) — ` +
+    `Chrome's encoding service exited unexpectedly mid-recording.`
+  );
+}
+
 interface ResolvedRect {
   left: number;
   top: number;
@@ -796,6 +927,7 @@ export async function recordJob(
 
   let chrome: ChildProcess | null = null;
   let cdp: CdpSession | null = null;
+  let unsubscribeStderr: (() => void) | null = null;
 
   try {
     progress.startPhase(
@@ -1130,6 +1262,41 @@ export async function recordJob(
     }
 
     progress.updatePhase("prepare", "Starting screen recording...");
+    const recordingStderrLines: string[] = [];
+    let recordingAbortDiagnosis: ScreenRecordingAbortDiagnosis | null = null;
+    let recordingAbortElapsedSec: number | undefined;
+    let tStartPerf = performance.now();
+    unsubscribeStderr = launched.onStderrLine((line) => {
+      recordingStderrLines.push(line);
+      if (recordingStderrLines.length > 200) {
+        recordingStderrLines.shift();
+      }
+      if (!recordingAbortDiagnosis) {
+        const detected = detectScreenRecordingServiceFailure(recordingStderrLines);
+        if (detected) {
+          recordingAbortDiagnosis = detected;
+          recordingAbortElapsedSec = Math.max(0.1, (performance.now() - tStartPerf) / 1000);
+        }
+      }
+    });
+    const throwIfRecordingAborted = (): void => {
+      if (!recordingAbortDiagnosis) return;
+      for (const line of recordingAbortDiagnosis.matchedLines) {
+        progress.onInfo(`Chrome stderr: ${line}`);
+      }
+      throw new Error(
+        formatScreenRecordingAbortedError(recordingAbortDiagnosis, {
+          outputWidth,
+          outputHeight,
+          dpr,
+          fps,
+          headless,
+          captureSpeed,
+          elapsedSec: recordingAbortElapsedSec,
+        })
+      );
+    };
+
     try {
       await send("Page.startScreenRecording", {
         frameRate: fps,
@@ -1148,7 +1315,7 @@ export async function recordJob(
     }
 
     await evalVal("window.__recordHelpers.nudgeRepaint()").catch(() => {});
-    const tStartPerf = performance.now();
+    tStartPerf = performance.now();
     await evalVal("window.__recordHelpers.startHeartbeat()").catch(() => {});
     progress.completePhase("prepare", "Page ready", { verboseOnly: true });
 
@@ -1442,6 +1609,7 @@ export async function recordJob(
 
     let completedEstimatedMs = 0;
     for (let stepIdx = 0; stepIdx < enabledSteps.length; stepIdx++) {
+      throwIfRecordingAborted();
       const rawStep = enabledSteps[stepIdx];
       const action = canonicalizeAction(rawStep.action);
       const stepDesc = formatStepDescription(rawStep);
@@ -2545,9 +2713,11 @@ export async function recordJob(
         }
       }
       finishStep();
+      throwIfRecordingAborted();
     }
 
     await sleepDemo(80);
+    throwIfRecordingAborted();
     await evalVal(
       "window.__recordHelpers && window.__recordHelpers.stopHeartbeat()"
     ).catch(() => {});
@@ -2556,7 +2726,42 @@ export async function recordJob(
       ((performance.now() - tStartPerf) / 1000) * captureSpeed
     );
 
-    const stopResult = await send<{ stream?: string }>("Page.stopScreenRecording");
+    let stopResult: { stream?: string };
+    try {
+      stopResult = await send<{ stream?: string }>("Page.stopScreenRecording");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/No active screen recording/i.test(msg)) {
+        if (!recordingAbortDiagnosis) {
+          await sleep(50);
+        }
+        const diagnosis: ScreenRecordingAbortDiagnosis =
+          recordingAbortDiagnosis ??
+          detectScreenRecordingServiceFailure(recordingStderrLines) ??
+          detectScreenRecordingServiceFailure(launched.getStderrLines()) ?? {
+            cause: "no-active-recording",
+            matchedLines: [],
+          };
+        for (const line of diagnosis.matchedLines) {
+          progress.onInfo(`Chrome stderr: ${line}`);
+        }
+        throw new Error(
+          formatScreenRecordingAbortedError(diagnosis, {
+            outputWidth,
+            outputHeight,
+            dpr,
+            fps,
+            headless,
+            captureSpeed,
+            elapsedSec: recordingAbortElapsedSec,
+            originalError: msg,
+          })
+        );
+      }
+      throw err;
+    }
+    unsubscribeStderr?.();
+    unsubscribeStderr = null;
     const rawCapturePath = path.join(tmpDir, "capture.mp4");
     const rawCaptureBytes = await drainScreenRecordingStream(
       send,
@@ -2763,6 +2968,8 @@ export async function recordJob(
     progress.failPhase();
     throw err;
   } finally {
+    unsubscribeStderr?.();
+    unsubscribeStderr = null;
     if (cdp?.ws && cdp.ws.readyState === WebSocket.OPEN) {
       cdp.ws.close();
     }

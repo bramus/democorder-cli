@@ -56,6 +56,10 @@ export interface CdpSession {
 export interface LaunchedChrome {
   chrome: ChildProcess;
   pageWsUrl: string;
+  /** Returns recent non-empty stderr lines emitted by Chrome (bounded ring buffer). */
+  getStderrLines: () => string[];
+  /** Subscribes to subsequent Chrome stderr lines; returns an unsubscribe callback. */
+  onStderrLine: (cb: (line: string) => void) => () => void;
 }
 
 export type BrowserDisplayMode = "auto" | "headless" | "headful";
@@ -311,6 +315,10 @@ export async function launchChrome(
   options: { headless?: boolean } = {}
 ): Promise<LaunchedChrome> {
   const headless = options.headless !== false;
+  const hasLoggingFlag = extraFlags.some(
+    (f) => f === "--enable-logging" || f.startsWith("--enable-logging=")
+  );
+  const hasLogLevelFlag = extraFlags.some((f) => f.startsWith("--log-level="));
   const args = [
     ...(headless ? ["--headless=new"] : []),
     "--no-first-run",
@@ -328,6 +336,8 @@ export async function launchChrome(
     "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     "--remote-allow-origins=*",
+    ...(hasLoggingFlag ? [] : ["--enable-logging=stderr"]),
+    ...(hasLogLevelFlag ? [] : ["--log-level=2"]),
     `--user-data-dir=${profileDir}`,
     ...extraFlags,
     "about:blank",
@@ -337,6 +347,55 @@ export async function launchChrome(
     stdio: ["ignore", "ignore", "pipe"],
     shell: false,
   });
+
+  const MAX_STDERR_LINES = 80;
+  const MAX_STDERR_LINE_LENGTH = 512;
+  const stderrLines: string[] = [];
+  const stderrListeners = new Set<(line: string) => void>();
+  let stderrRemainder = "";
+
+  const pushStderrLine = (rawLine: string) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return;
+    const bounded =
+      trimmed.length > MAX_STDERR_LINE_LENGTH
+        ? `${trimmed.slice(0, MAX_STDERR_LINE_LENGTH)}…`
+        : trimmed;
+    stderrLines.push(bounded);
+    if (stderrLines.length > MAX_STDERR_LINES) {
+      stderrLines.shift();
+    }
+    for (const cb of [...stderrListeners]) {
+      try {
+        cb(bounded);
+      } catch {
+        // Ignore listener errors so stderr draining never breaks
+      }
+    }
+  };
+
+  chrome.stderr?.on("data", (chunk: Buffer) => {
+    stderrRemainder += chunk.toString();
+    const parts = stderrRemainder.split(/\r?\n/);
+    stderrRemainder = parts.pop() ?? "";
+    for (const part of parts) {
+      pushStderrLine(part);
+    }
+  });
+  chrome.stderr?.once("end", () => {
+    if (stderrRemainder) {
+      pushStderrLine(stderrRemainder);
+      stderrRemainder = "";
+    }
+  });
+
+  const getStderrLines = (): string[] => [...stderrLines];
+  const onStderrLine = (cb: (line: string) => void): (() => void) => {
+    stderrListeners.add(cb);
+    return () => {
+      stderrListeners.delete(cb);
+    };
+  };
 
   const terminateChrome = async () => {
     if (!chrome.pid || chrome.exitCode !== null) return;
@@ -363,7 +422,6 @@ export async function launchChrome(
       const cleanup = () => {
         clearTimeout(timer);
         chrome.stderr?.off("data", onStderr);
-        chrome.stderr?.resume();
         chrome.off("exit", onExit);
         chrome.off("error", onError);
       };
@@ -423,7 +481,12 @@ export async function launchChrome(
       throw new Error("Could not find Chrome page debugging target.");
     }
 
-    return { chrome, pageWsUrl: pageTarget.webSocketDebuggerUrl };
+    return {
+      chrome,
+      pageWsUrl: pageTarget.webSocketDebuggerUrl,
+      getStderrLines,
+      onStderrLine,
+    };
   } catch (err) {
     await terminateChrome();
     throw err;
