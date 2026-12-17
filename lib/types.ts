@@ -63,9 +63,6 @@ export type ContrastPreference = "no-preference" | "more" | "less" | "custom";
 /** Emulated `prefers-reduced-transparency` media feature value. */
 export type ReducedTransparency = "no-preference" | "reduce";
 
-/** Legacy screencast frame format (kept for compatibility). */
-export type ScreencastFormat = "jpeg" | "png";
-
 /** Execution mode for head-injected `<script>` code. */
 export type ScriptInjectionType = "blocking" | "module";
 
@@ -1047,8 +1044,6 @@ export interface RecordingConfig {
    * @default "blocking"
    */
   scriptType?: ScriptInjectionType;
-  /** @deprecated Use a leading `{ action: "eval", expression }` ("Execute JavaScript") step instead. */
-  beforeStartEval?: string;
   /**
    * Intercept `window.alert()` calls and render a non-blocking browser-style dialog inside the viewport.
    * @default false
@@ -1058,18 +1053,6 @@ export interface RecordingConfig {
   alertOrigin?: string;
   /** Additional allowlisted Chromium launch flags (e.g. `["--enable-experimental-web-platform-features"]`). */
   chromeFlags?: string[];
-  /**
-   * Legacy screencast frame format (`"jpeg"` or `"png"`).
-   * @default "jpeg"
-   */
-  screencastFormat?: ScreencastFormat;
-  /**
-   * Legacy JPEG screencast quality (1–100).
-   * @default 98
-   * @minimum 1
-   * @maximum 100
-   */
-  screencastQuality?: number;
   /** Ordered list of interaction steps to replay and record. */
   steps: RecordingStep[];
 }

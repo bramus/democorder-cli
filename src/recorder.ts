@@ -1228,18 +1228,6 @@ export async function recordJob(
       await sleep(waitBeforeStartMs);
     }
 
-    if (typeof config.beforeStartEval === "string" && config.beforeStartEval.trim()) {
-      progress.updatePhase("prepare", "Running beforeStartEval...");
-      await evalVal(config.beforeStartEval, true);
-      await evalVal(
-        "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
-        true
-      ).catch(() => {});
-      await evalVal(
-        "window.__democorderOverlayScrollbars && window.__democorderOverlayScrollbars.clear()"
-      ).catch(() => {});
-    }
-
     const capturePosterPng = async (): Promise<Buffer> => {
       const shot = await send<{ data: string }>("Page.captureScreenshot", {
         format: "png",

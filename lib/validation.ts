@@ -9,7 +9,6 @@ import {
 import type {
   CanonicalAction,
   EasingName,
-  EvalStep,
   PointerType,
   RecordingConfig,
   RecordingStep,
@@ -764,15 +763,6 @@ function pruneUndefined<T>(obj: T): T {
   return obj;
 }
 
-export function buildBeforeStartEvalStep(rawCode: string): EvalStep | null {
-  const trimmed = rawCode.trim();
-  if (!trimmed) return null;
-  const needsAwait = /\b(?:async|await|Promise)\b|\.then\s*\(/.test(trimmed);
-  return needsAwait
-    ? { action: "eval", expression: trimmed, awaitPromise: true }
-    : { action: "eval", expression: trimmed };
-}
-
 /**
  * Produces a clean, deterministic, portable recording.json object with `name` and `url` first.
  */
@@ -847,20 +837,8 @@ export function buildPortableRecordingObject(config: RecordingConfig): Recording
   if (config.chromeFlags && config.chromeFlags.length > 0) {
     ordered.chromeFlags = config.chromeFlags.map((f) => f.trim()).filter(Boolean);
   }
-  if (config.screencastFormat && config.screencastFormat !== "jpeg") {
-    ordered.screencastFormat = config.screencastFormat;
-  }
-  if (config.screencastQuality !== undefined && config.screencastQuality !== 98) {
-    ordered.screencastQuality = config.screencastQuality;
-  }
 
-  const migratedBeforeStep =
-    typeof config.beforeStartEval === "string"
-      ? buildBeforeStartEvalStep(config.beforeStartEval)
-      : null;
-  const rawSteps = migratedBeforeStep ? [migratedBeforeStep, ...config.steps] : config.steps;
-
-  ordered.steps = rawSteps.map((step) => {
+  ordered.steps = config.steps.map((step) => {
     const copy = { ...step } as Record<string, unknown>;
     delete copy.clickEffect;
     if (copy.enabled === true) {
@@ -954,16 +932,9 @@ export function parseImportedRecordingJson(rawText: string): ParsedImportResult 
     delete cfg.scriptType;
   }
 
-  // Canonicalize step action aliases on import so the editor shows consistent action types,
-  // strip legacy per-step clickEffect overrides (clickEffect is a global recording setting),
-  // and migrate legacy top-level beforeStartEval into a leading Execute JavaScript (eval) step.
-  const migratedBeforeStep =
-    typeof cfg.beforeStartEval === "string"
-      ? buildBeforeStartEvalStep(cfg.beforeStartEval)
-      : null;
-  delete cfg.beforeStartEval;
-
-  const canonicalSteps = cfg.steps.map((step) => {
+  // Canonicalize step action aliases on import so the editor shows consistent action types
+  // and strip legacy per-step clickEffect overrides (clickEffect is a global recording setting).
+  cfg.steps = cfg.steps.map((step) => {
     const copy = {
       ...step,
       action: canonicalizeAction(step.action),
@@ -977,8 +948,6 @@ export function parseImportedRecordingJson(rawText: string): ParsedImportResult 
     }
     return copy;
   }) as unknown as RecordingStep[];
-
-  cfg.steps = migratedBeforeStep ? [migratedBeforeStep, ...canonicalSteps] : canonicalSteps;
 
   return {
     config: {
