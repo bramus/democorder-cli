@@ -12,7 +12,7 @@ import {
   summarizeStep,
   type RecordingStep,
   type SourceUrlKind,
-} from "democorder-lib";
+} from "../lib/index.js";
 
 export type ProgressPhase =
   | "load"

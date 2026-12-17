@@ -23,14 +23,21 @@
   "bin": {
     "democorder": "dist/cli/index.js"
   },
+  "exports": {
+    "./types": {
+      "types": "./dist/lib/types.d.ts",
+      "import": "./dist/lib/types.js"
+    },
+    "./schema": "./dist/recording.schema.json"
+  },
   "scripts": {
-    "build:lib": "npm --prefix ../democorder-lib run build",
-    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "prebuild": "npm run build:lib && npm run clean",
-    "build": "tsc",
+    "build:lib": "tsc -b tsconfig.lib.json",
+    "build:schema": "node scripts/generate-schema.mjs",
+    "clean": "node -e \"import('node:fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('.tsbuildinfo.lib', { force: true }); })\"",
+    "prebuild": "npm run clean",
+    "build": "tsc -b tsconfig.lib.json && tsc && npm run build:schema",
     "postbuild": "node scripts/postbuild.js",
-    "pretypecheck": "npm run build:lib",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b tsconfig.lib.json && tsc --noEmit",
     "test": "npm run build && node --test test/*.test.mjs",
     "record": "node ./dist/cli/index.js",
     "prepublishOnly": "if [ -z \"$PUBLISH\" ]; then printf '\\n🛑 ERROR: This package must be published using `npm run pub`\\n\\n' && exit 1; fi",
@@ -40,7 +47,6 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "democorder-lib": "file:../democorder-lib",
     "sharp": "^0.35.6"
   },
   "devDependencies": {

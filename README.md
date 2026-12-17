@@ -2,9 +2,22 @@
 
 > Scripted, reproducible web demo recordings.
 
-Headless Chrome CDP video recorder CLI for portable `recording.json` files created with [The Democorder Studio](https://studio.democorder.app) — part of [The Democorder](https://democorder.app).
+Headless Chrome CDP video recorder CLI for portable [`recording.json`](https://democorder.app/format) files — part of **[The Democorder](https://democorder.app/)**.
 
 Reads the target `"url"` stored in each recording JSON (auto-converting CodePen 2.0 URLs to `*.codepen.dev`), runs the scripted interactions in headless Chrome 153+ via native CDP `Page.startScreenRecording`, and outputs an H.264 `.mp4`, a companion AV1 `-av1.mp4` (when supported by `ffmpeg`), and an `.avif` poster image.
+
+## Links
+
+- **Website:** [democorder.app](https://democorder.app/) — Overview, workflow, and live examples
+- **The Democorder Studio:** [studio.democorder.app](https://studio.democorder.app/) — Visual `recording.json` editor with live 1× preview and direct CLI URLs
+- **Format Reference:** [democorder.app/format](https://democorder.app/format) — Full `recording.json` schema, options, and 21 step actions ([JSON Schema](https://democorder.app/schema/recording.schema.json))
+- **npm:** [npmjs.com/package/democorder](https://www.npmjs.com/package/democorder)
+
+## Creating `recording.json` files
+
+The easiest way to author and fine-tune a `recording.json` is visually in **[The Democorder Studio](https://studio.democorder.app/)**. Paste any demo URL, build your step timeline over a live preview stage, and either export the JSON file or pass its direct Studio URL straight to `democorder`.
+
+To author or edit `recording.json` files by hand, see the **[`recording.json` format reference](https://democorder.app/format)**, add `"$schema": "https://democorder.app/schema/recording.schema.json"` for IDE autocomplete, or import the TypeScript types directly via `import type { RecordingConfig } from "democorder/types"`.
 
 ## Requirements
 

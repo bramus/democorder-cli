@@ -7,7 +7,7 @@ import {
   PREFERENCE_NOTIFICATION_TITLE_ATTR,
   PREFERENCE_NOTIFICATION_VALUE_ATTR,
   type PointerType,
-} from "democorder-lib";
+} from "../lib/index.js";
 
 export interface InitialCursorState {
   x: number;

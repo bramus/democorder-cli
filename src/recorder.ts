@@ -53,7 +53,7 @@ import {
   type RecordingConfig,
   type SourceUrlKind,
   type Waypoint,
-} from "democorder-lib";
+} from "../lib/index.js";
 import { buildPageBootstrapScript, type InitialCursorState } from "./bootstrap.js";
 import {
   assertSupportedChromeVersion,

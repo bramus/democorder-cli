@@ -1,13 +1,14 @@
 # AGENTS.md — `democorder`
 
-Headless Chrome CDP video recorder CLI for portable `recording.json` files. Consumes the shared schema and helpers from `../democorder-lib` (`file:../democorder-lib`) and pairs with the visual editor in `../democorder-studio`.
+Headless Chrome CDP video recorder CLI for portable `recording.json` files. Houses the shared zero-dependency schema and helpers in `lib/` (also consumed by `../democorder-studio`).
 
 ## Commands
 
-See `package.json` for scripts (note `prebuild` and `pretypecheck` automatically rebuild `../democorder-lib`):
-- `npm run build` — builds `democorder-lib`, cleans and compiles `src/` to `dist/cli/`, then runs `postbuild` (`scripts/postbuild.js`) to rewrite `democorder-lib` imports directly to their owning `./lib/*.js` modules, copy only transitively reachable runtime `.js` modules into `dist/cli/lib/`, copy `README.md`/`LICENSE`, mark `dist/cli/index.js` executable, and emit a clean root-relative `dist/package.json` without `democorder-lib` in `dependencies`.
-- `npm run typecheck` — builds `democorder-lib` and runs `tsc --noEmit`.
-- `npm test` — builds and runs `node --test test/*.test.mjs`.
+See `package.json` for scripts:
+- `npm run build:lib` — compiles `lib/` to `dist/lib/` (`.js` + `.d.ts`) via `tsconfig.lib.json`.
+- `npm run build` — cleans `dist/`, compiles `lib/` to `dist/lib/` and `src/` to `dist/cli/`, then runs `postbuild` (`scripts/postbuild.js`) to copy `README.md`/`LICENSE`, mark `dist/cli/index.js` executable, and emit a clean root-relative `dist/package.json`.
+- `npm run typecheck` — builds `lib/` and runs `tsc --noEmit`.
+- `npm test` — builds and runs `node --test test/*.test.mjs` (both CLI and shared `lib/` tests).
 - `npm run record -- <args>` — runs `dist/cli/index.js` (also exposed as the `democorder` bin). Accepts local `recording.json` files or remote `http(s)://` JSON URLs (auto-busting GitHub Gist raw CDN cache). Use `--dry-run` to validate JSONs and URL resolution without launching Chrome.
 - `npm run pub` — builds and publishes `./dist` as the package root (`npm publish ./dist`). Direct `npm publish` from the repo root is blocked by `prepublishOnly`. Pass `-- --dry-run` to verify the tarball manifest locally.
 
@@ -15,13 +16,14 @@ Requires a local Chrome/Chromium 153+ binary (auto-detected or `CHROME_BIN` / `-
 
 ## Source Map
 
+- `lib/` — Shared zero-runtime-dependency, environment-agnostic TypeScript contract (runs in both Node ESM and browsers; also consumed by `../democorder-studio`): `types.ts`, `actions.ts`, `validation.ts`, `codepen.ts`, `cursors.ts`, `injection.ts`, `preferences.ts`, `scrollbars.ts`, and `index.ts`.
 - `src/index.ts` — CLI argument parser, usage text, job builder, and bounded-concurrency runner.
 - `src/recorder.ts` — Core recording orchestrator: JSON loading & validation, behind-the-scenes CodePen candidate probing (`resolveReachableTargetUrl`), Chrome 153+ version assertion, CDP session setup, step execution loop, native `Page.startScreenRecording` + chunked `IO.read` capture, lossless PNG poster screenshots, and temp-dir lifecycle.
 - `src/bootstrap.ts` — In-page script (`buildPageBootstrapScript`) injected via `Page.addScriptToEvaluateOnNewDocument` so the cursor/overlay and `window.__recordHelpers` survive cross-document navigations.
 - `src/cdp.ts` — Zero-dependency Chrome launcher (`findChrome`, `launchChrome`, `parseChromeMajorVersion`, `assertSupportedChromeVersion`) and raw WebSocket CDP client (`createCdpSession`).
 - `src/encode.ts` — `ffmpeg` discovery, AV1 encoder detection, CFR H.264 / AV1 MP4 transcoding from the native captured MP4 with live `-progress pipe:1` parsing, `--keep-frames` PNG extraction (`extractFramesFromVideo`), and `sharp`-based AVIF poster output (`encodeMediaOutputs`).
 - `src/progress.ts` — Zero-dependency terminal progress reporter (`ProgressManager`, `createFfmpegProgressParser`, `sanitizeTerminalText`) supporting animated TTY phase/step/encode progress (single-job and concurrent multi-line dashboard) plus clean plain-text milestones for non-TTY/CI.
-- `scripts/postbuild.js` — Assembles `./dist` as a minimal, self-contained publishable package root (resolves imported `democorder-lib` symbols to their owning leaf modules, rewrites `dist/cli/*.js` imports to `./lib/<module>.js`, copies only transitively reachable `.js` modules into `dist/cli/lib/`, copies `README.md`/`LICENSE` into `dist/`, marks `dist/cli/index.js` executable, and writes a rewritten `dist/package.json` with `democorder-lib` removed from `dependencies`, `./dist/` stripped, and repo-only fields removed).
+- `scripts/postbuild.js` — Assembles `./dist` as a minimal, self-contained publishable package root (verifies `dist/cli/` and `dist/lib/`, copies `README.md`/`LICENSE` into `dist/`, marks `dist/cli/index.js` executable, and writes a rewritten `dist/package.json` with `./dist/` stripped and repo-only fields removed).
 
 ## Key Architectural Decisions & Invariants
 

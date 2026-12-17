@@ -11,7 +11,7 @@ import {
   isRemoteRecordingUrl,
   isStepEnabled,
   validateRemoteRecordingUrl,
-} from "democorder-lib";
+} from "../lib/index.js";
 import { findChrome, type BrowserDisplayMode } from "./cdp.js";
 import { detectAv1Encoder, findFfmpeg } from "./encode.js";
 import {
