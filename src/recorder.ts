@@ -1989,7 +1989,7 @@ export async function recordJob(
         if (s.moveTo !== false && cursorEnabled) {
           const prevPointer = cursorMirror.type;
           if (s.pointer) await setPointerState(s.pointer, true);
-          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 300, s.easing ?? "easeInOutCubic");
           if (s.pointer && s.restorePointer) await setPointerState(prevPointer);
         }
         const ok = await evalVal<boolean>(
@@ -2032,7 +2032,7 @@ export async function recordJob(
           if (cursorEnabled) {
             await setPointerState(s.pointer ?? "text", true);
             changedPointer = true;
-            await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 260);
+            await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 300, s.easing ?? "easeInOutCubic");
           }
           if (s.click !== false) {
             cursorMirror.pressed = true;
@@ -2138,7 +2138,7 @@ export async function recordJob(
 
           const prevPointer = cursorMirror.type;
           await setPointerState(s.hoverPointer ?? "grab", true);
-          await moveCursorTo(valueToX(startVal), pt.rect.cy, s.moveDuration ?? 280);
+          await moveCursorTo(valueToX(startVal), pt.rect.cy, s.moveDuration ?? 300, easingName);
           await setPointerState(s.dragPointer ?? "grabbing", true);
           cursorMirror.pressed = true;
           if (cursorEnabled) {
@@ -2174,7 +2174,7 @@ export async function recordJob(
               await moveCursorTo(
                 pt.x,
                 pt.y,
-                s.moveDuration ?? 260,
+                s.moveDuration ?? 300,
                 s.easing ?? "easeInOutCubic"
               );
             }
@@ -2311,7 +2311,7 @@ export async function recordJob(
             await moveCursorTo(
               pt.x,
               pt.y,
-              s.moveDuration ?? 260,
+              s.moveDuration ?? 300,
               s.easing ?? "easeInOutCubic"
             );
             cursorMirror.pressed = true;
@@ -2362,7 +2362,7 @@ export async function recordJob(
 
         if (cursorEnabled) {
           await setPointerState(s.pointer ?? "pointer", true);
-          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 280);
+          await moveCursorTo(pt.x, pt.y, s.moveDuration ?? 300, s.easing ?? "easeInOutCubic");
         }
 
         const useInteractivePicker =
@@ -2407,7 +2407,12 @@ export async function recordJob(
           );
 
           if (optRect) {
-            await moveCursorTo(optRect.x, optRect.y, s.optionMoveDuration ?? 320);
+            await moveCursorTo(
+              optRect.x,
+              optRect.y,
+              s.optionMoveDuration ?? 320,
+              s.easing ?? "easeInOutCubic"
+            );
             await sleepDemo(s.optionHoverDuration ?? 180);
 
             cursorMirror.pressed = true;
