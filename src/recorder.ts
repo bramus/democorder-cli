@@ -597,6 +597,20 @@ export async function fetchRecordingJsonFromUrl(
   throw new Error(`Too many redirects while downloading "${rawUrl}".`);
 }
 
+export interface RecordJobResult {
+  mp4Path: string;
+  av1Path: string | null;
+  posterPath: string | null;
+  mp4Size: number;
+  av1Size: number | null;
+  posterSize: number | null;
+  elapsedMs: number;
+  rawAv1: boolean;
+  outputWidth: number;
+  outputHeight: number;
+  fps: number;
+}
+
 export interface RecordRuntimeOptions {
   chromeBin: string;
   ffmpegBin?: string | null;
@@ -610,6 +624,7 @@ export interface RecordRuntimeOptions {
   urlOverride?: string;
   baseUrl?: string;
   progress?: JobProgressReporter;
+  signal?: AbortSignal;
 }
 
 export function resolveTargetUrl(
@@ -798,9 +813,15 @@ export function isHtmlContentType(contentType: string | undefined): boolean {
 export async function recordJob(
   job: RecordJob,
   options: RecordRuntimeOptions
-): Promise<void> {
+): Promise<RecordJobResult> {
   const jobStartMs = performance.now();
   const progress = options.progress ?? createNoopJobProgressReporter();
+  const throwIfCancelled = (): void => {
+    if (options.signal?.aborted) {
+      throw new Error("Recording cancelled.");
+    }
+  };
+  throwIfCancelled();
 
   let config: RecordingConfig;
   let outPaths: { mp4Path: string; av1Path: string; posterPath: string };
@@ -929,7 +950,18 @@ export async function recordJob(
   let cdp: CdpSession | null = null;
   let unsubscribeStderr: (() => void) | null = null;
 
+  const onAbort = () => {
+    if (cdp?.ws && cdp.ws.readyState === WebSocket.OPEN) {
+      cdp.ws.close();
+    }
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill("SIGTERM");
+    }
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
+    throwIfCancelled();
     progress.startPhase(
       "launch",
       headless ? "Launching headless Chrome..." : "Launching Chrome (headful)..."
@@ -1268,6 +1300,7 @@ export async function recordJob(
       }
     });
     const throwIfRecordingAborted = (): void => {
+      throwIfCancelled();
       if (!recordingAbortDiagnosis) return;
       for (const line of recordingAbortDiagnosis.matchedLines) {
         progress.onInfo(`Chrome stderr: ${line}`);
@@ -2878,13 +2911,24 @@ export async function recordJob(
       const sizeParts = [`AV1 (raw) ${formatBytes(mp4Size)}`];
       if (posterSize !== null) sizeParts.push(`poster ${formatBytes(posterSize)}`);
       const displayOut = formatDisplayPath(outPaths.mp4Path);
-      progress.onComplete(
-        `${displayOut} (${sizeParts.join(", ")})`,
-        performance.now() - jobStartMs
-      );
-      return;
+      const elapsedMs = performance.now() - jobStartMs;
+      progress.onComplete(`${displayOut} (${sizeParts.join(", ")})`, elapsedMs);
+      return {
+        mp4Path: outPaths.mp4Path,
+        av1Path: null,
+        posterPath: posterSize !== null ? outPaths.posterPath : null,
+        mp4Size,
+        av1Size: null,
+        posterSize,
+        elapsedMs,
+        rawAv1: true,
+        outputWidth,
+        outputHeight,
+        fps,
+      };
     }
 
+    throwIfCancelled();
     const ffmpegBin = options.ffmpegBin!;
 
     if (options.keepFrames) {
@@ -2953,14 +2997,26 @@ export async function recordJob(
     if (av1Size !== null) sizeParts.push(`AV1 ${formatBytes(av1Size)}`);
     if (posterSize !== null) sizeParts.push(`poster ${formatBytes(posterSize)}`);
     const displayOut = formatDisplayPath(outPaths.mp4Path);
-    progress.onComplete(
-      `${displayOut} (${sizeParts.join(", ")})`,
-      performance.now() - jobStartMs
-    );
+    const elapsedMs = performance.now() - jobStartMs;
+    progress.onComplete(`${displayOut} (${sizeParts.join(", ")})`, elapsedMs);
+    return {
+      mp4Path: outPaths.mp4Path,
+      av1Path: av1Size !== null ? outPaths.av1Path : null,
+      posterPath: posterSize !== null ? outPaths.posterPath : null,
+      mp4Size,
+      av1Size,
+      posterSize,
+      elapsedMs,
+      rawAv1: false,
+      outputWidth,
+      outputHeight,
+      fps,
+    };
   } catch (err) {
     progress.failPhase();
     throw err;
   } finally {
+    options.signal?.removeEventListener("abort", onAbort);
     unsubscribeStderr?.();
     unsubscribeStderr = null;
     if (cdp?.ws && cdp.ws.readyState === WebSocket.OPEN) {

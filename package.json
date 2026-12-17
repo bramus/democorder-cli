@@ -24,6 +24,10 @@
     "democorder": "dist/cli/index.js"
   },
   "exports": {
+    ".": {
+      "types": "./dist/cli/api.d.ts",
+      "import": "./dist/cli/api.js"
+    },
     "./types": {
       "types": "./dist/lib/types.d.ts",
       "import": "./dist/lib/types.js"
