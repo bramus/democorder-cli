@@ -673,6 +673,213 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       return Math.max(0, Math.min(maxRange, raw));
     }
 
+    function collectScrollIntoViewTasks(targetEl) {
+      const tasks = [];
+      if (!targetEl || targetEl.nodeType !== 1) return tasks;
+
+      let curDoc = targetEl.ownerDocument || document;
+      let curWin = curDoc.defaultView || window;
+      const initialRect = targetEl.getBoundingClientRect();
+      let curRect = {
+        left: initialRect.left,
+        top: initialRect.top,
+        width: initialRect.width,
+        height: initialRect.height,
+      };
+      let shiftX = 0;
+      let shiftY = 0;
+
+      const processDocument = (startNode, doc, win, elForMargins) => {
+        const elCs = elForMargins ? win.getComputedStyle(elForMargins) : null;
+        const elMTop = elCs ? parsePx(elCs.scrollMarginTop) : 0;
+        const elMBottom = elCs ? parsePx(elCs.scrollMarginBottom) : 0;
+        const elMLeft = elCs ? parsePx(elCs.scrollMarginLeft) : 0;
+        const elMRight = elCs ? parsePx(elCs.scrollMarginRight) : 0;
+
+        const seen = new Set();
+        const pushScroller = (scEl, isRoot) => {
+          if (!scEl || seen.has(scEl)) return;
+          seen.add(scEl);
+          const maxRangeX = Math.max(0, scEl.scrollWidth - scEl.clientWidth);
+          const maxRangeY = Math.max(0, scEl.scrollHeight - scEl.clientHeight);
+          if (maxRangeX <= 1 && maxRangeY <= 1) return;
+          const st = win.getComputedStyle(scEl);
+          const canX = isRoot || st.overflowX === "auto" || st.overflowX === "scroll";
+          const canY = isRoot || st.overflowY === "auto" || st.overflowY === "scroll";
+          if ((!canX || maxRangeX <= 1) && (!canY || maxRangeY <= 1)) return;
+
+          const startX = isRoot ? win.scrollX : scEl.scrollLeft;
+          const startY = isRoot ? win.scrollY : scEl.scrollTop;
+          let portW;
+          let portH;
+          let elLeftInContent;
+          let elTopInContent;
+
+          if (isRoot) {
+            portW = scEl.clientWidth || win.innerWidth;
+            portH = scEl.clientHeight || win.innerHeight;
+            elLeftInContent = curRect.left + shiftX + startX;
+            elTopInContent = curRect.top + shiftY + startY;
+          } else {
+            const scRect = scEl.getBoundingClientRect();
+            const bLeft = parsePx(st.borderLeftWidth);
+            const bTop = parsePx(st.borderTopWidth);
+            portW = scEl.clientWidth;
+            portH = scEl.clientHeight;
+            elLeftInContent = curRect.left + shiftX - (scRect.left + bLeft) + startX;
+            elTopInContent = curRect.top + shiftY - (scRect.top + bTop) + startY;
+          }
+
+          const padCs = win.getComputedStyle(isRoot ? doc.documentElement : scEl);
+          const mTop = elMTop + parsePx(padCs.scrollPaddingTop);
+          const mBottom = elMBottom + parsePx(padCs.scrollPaddingBottom);
+          const mLeft = elMLeft + parsePx(padCs.scrollPaddingLeft);
+          const mRight = elMRight + parsePx(padCs.scrollPaddingRight);
+
+          const endX =
+            canX && maxRangeX > 1
+              ? computeAlignedScrollOffset(
+                  startX,
+                  maxRangeX,
+                  portW,
+                  elLeftInContent,
+                  curRect.width,
+                  "nearest",
+                  mLeft,
+                  mRight
+                )
+              : startX;
+          const endY =
+            canY && maxRangeY > 1
+              ? computeAlignedScrollOffset(
+                  startY,
+                  maxRangeY,
+                  portH,
+                  elTopInContent,
+                  curRect.height,
+                  "nearest",
+                  mTop,
+                  mBottom
+                )
+              : startY;
+
+          const dx = endX - startX;
+          const dy = endY - startY;
+          if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+            tasks.push({ el: scEl, win, isRoot, startX, startY, endX, endY });
+            shiftX -= dx;
+            shiftY -= dy;
+          }
+        };
+
+        let cur = getParentElementOrHost(startNode);
+        while (cur && cur.nodeType === 1) {
+          if (isRootEl(cur, doc)) break;
+          pushScroller(cur, false);
+          cur = getParentElementOrHost(cur);
+        }
+        const rootScroller = doc.scrollingElement || doc.documentElement;
+        if (rootScroller) {
+          pushScroller(rootScroller, true);
+        }
+      };
+
+      processDocument(targetEl, curDoc, curWin, targetEl);
+
+      while (curWin && curWin !== window) {
+        let frameEl = null;
+        try {
+          frameEl = curWin.frameElement;
+        } catch {
+          frameEl = null;
+        }
+        if (!frameEl) break;
+        const parentDoc = frameEl.ownerDocument;
+        const parentWin = parentDoc && parentDoc.defaultView;
+        if (!parentDoc || !parentWin) break;
+        const fr = frameEl.getBoundingClientRect();
+        const fcs = parentWin.getComputedStyle(frameEl);
+        const offX = fr.left + parsePx(fcs.borderLeftWidth) + parsePx(fcs.paddingLeft);
+        const offY = fr.top + parsePx(fcs.borderTopWidth) + parsePx(fcs.paddingTop);
+        curRect = {
+          left: curRect.left + shiftX + offX,
+          top: curRect.top + shiftY + offY,
+          width: curRect.width,
+          height: curRect.height,
+        };
+        shiftX = 0;
+        shiftY = 0;
+        curDoc = parentDoc;
+        curWin = parentWin;
+        processDocument(frameEl, curDoc, curWin, null);
+      }
+
+      return tasks;
+    }
+
+    async function animateScrollIntoViewTasks(tasks) {
+      if (!tasks || tasks.length === 0) return false;
+      let maxDist = 0;
+      for (const task of tasks) {
+        const d = Math.hypot(task.endX - task.startX, task.endY - task.startY);
+        if (d > maxDist) maxDist = d;
+      }
+      if (maxDist <= 1) return false;
+
+      const baseDurMs = Math.round(Math.max(300, Math.min(650, 260 + maxDist * 0.45)));
+      const durationMs = Math.round(baseDurMs / CAPTURE_SPEED);
+
+      const savedStyles = tasks.map(({ el }) => {
+        const entry = {
+          el,
+          prevSnapVal: el.style.getPropertyValue("scroll-snap-type"),
+          prevSnapPrio: el.style.getPropertyPriority("scroll-snap-type"),
+          prevBehVal: el.style.getPropertyValue("scroll-behavior"),
+          prevBehPrio: el.style.getPropertyPriority("scroll-behavior"),
+        };
+        try {
+          el.style.setProperty("scroll-snap-type", "none", "important");
+          el.style.setProperty("scroll-behavior", "auto", "important");
+        } catch {}
+        return entry;
+      });
+
+      try {
+        await runRafAnimation(durationMs, "easeInOutCubic", (t) => {
+          for (const task of tasks) {
+            const left = task.startX + (task.endX - task.startX) * t;
+            const top = task.startY + (task.endY - task.startY) * t;
+            if (task.isRoot) {
+              task.win.scrollTo({ left, top, behavior: "instant" });
+            } else if (typeof task.el.scrollTo === "function") {
+              task.el.scrollTo({ left, top, behavior: "instant" });
+            } else {
+              task.el.scrollLeft = left;
+              task.el.scrollTop = top;
+            }
+            notifyScrolledElement(task.el, task.win);
+          }
+        });
+      } finally {
+        for (const entry of savedStyles) {
+          if (!entry.el || !entry.el.isConnected) continue;
+          try {
+            if (entry.prevSnapVal) {
+              entry.el.style.setProperty("scroll-snap-type", entry.prevSnapVal, entry.prevSnapPrio);
+            } else {
+              entry.el.style.removeProperty("scroll-snap-type");
+            }
+            if (entry.prevBehVal) {
+              entry.el.style.setProperty("scroll-behavior", entry.prevBehVal, entry.prevBehPrio);
+            } else {
+              entry.el.style.removeProperty("scroll-behavior");
+            }
+          } catch {}
+        }
+      }
+      return true;
+    }
+
     function detectScroller(targetSelector, frameSelector, elementSelector) {
       let targetDoc = document;
       let targetWin = window;
@@ -1059,13 +1266,28 @@ export function buildPageBootstrapScript(opts: BootstrapOptions): string {
       getCursor() {
         return { ...cursorState };
       },
-      getRect(selector, opts = {}) {
-        const found = queryDeep(selector, opts.frame);
-        if (!found) return null;
-        const { el, offsetX, offsetY } = found;
-        if (opts.scrollIntoView !== false && typeof el.scrollIntoView === "function") {
-          el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      async scrollTargetIntoView(selector, frameSelector, mode = "smooth") {
+        if (mode === false) return false;
+        const found = queryDeep(selector, frameSelector);
+        if (!found || !found.el) return false;
+        const { el } = found;
+        if (mode === "instant") {
+          if (typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+          }
+          return true;
         }
+        const tasks = collectScrollIntoViewTasks(el);
+        return animateScrollIntoViewTasks(tasks);
+      },
+      getRect(selector, opts = {}) {
+        let found = queryDeep(selector, opts.frame);
+        if (!found) return null;
+        if (opts.scrollIntoView !== false && typeof found.el.scrollIntoView === "function") {
+          found.el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+          found = queryDeep(selector, opts.frame) || found;
+        }
+        const { el, offsetX, offsetY } = found;
 
         let left;
         let top;

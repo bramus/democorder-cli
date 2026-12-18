@@ -39,6 +39,7 @@ import {
   parseScrollTarget,
   PREFERENCE_SPECS,
   resolvePreferenceValue,
+  resolveScrollIntoViewMode,
   stripUnsafeKeys,
   suggestExportFilename,
   validateChromeFlags,
@@ -51,6 +52,7 @@ import {
   type PointerType,
   type PreferenceStep,
   type RecordingConfig,
+  type ScrollIntoViewMode,
   type SourceUrlKind,
   type Waypoint,
 } from "../lib/index.js";
@@ -1363,11 +1365,18 @@ export async function recordJob(
       anchor?: string;
       offsetX?: number;
       offsetY?: number;
-      scrollIntoView?: boolean;
+      scrollIntoView?: ScrollIntoViewMode;
       x?: number | string;
       y?: number | string;
     }): Promise<ResolvedPoint> => {
       if (typeof step.selector === "string" && step.selector.trim()) {
+        const sivMode = resolveScrollIntoViewMode(step.scrollIntoView, config.scrollIntoView);
+        if (sivMode !== false) {
+          await evalVal(
+            `window.__recordHelpers.scrollTargetIntoView(${JSON.stringify(step.selector)}, ${JSON.stringify(step.frame ?? null)}, ${JSON.stringify(sivMode)})`,
+            true
+          );
+        }
         const rect = await evalVal<ResolvedRect | null>(
           `window.__recordHelpers.getRect(${JSON.stringify(step.selector)}, ${JSON.stringify({
             frame: step.frame ?? null,
@@ -1375,7 +1384,7 @@ export async function recordJob(
             anchor: step.anchor ?? "center",
             offsetX: step.offsetX ?? 0,
             offsetY: step.offsetY ?? 0,
-            scrollIntoView: step.scrollIntoView !== false,
+            scrollIntoView: false,
           })})`
         );
         if (!rect) {
@@ -1809,6 +1818,7 @@ export async function recordJob(
               anchor: s.toAnchor ?? "center",
               offsetX: s.toOffsetX ?? 0,
               offsetY: s.toOffsetY ?? 0,
+              scrollIntoView: s.scrollIntoView,
             });
             endX = endPt.x;
             endY = endPt.y;
@@ -2668,6 +2678,7 @@ export async function recordJob(
           anchor: "bottom-right",
           offsetX: -6,
           offsetY: -6,
+          scrollIntoView: s.scrollIntoView,
         });
         const startW = startPt.rect!.width;
         const startH = startPt.rect!.height;

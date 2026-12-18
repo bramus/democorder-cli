@@ -48,6 +48,17 @@ export type ScrollAxis = "auto" | "vertical" | "horizontal" | "inline" | "block"
  */
 export type ScrollLogicalPosition = "start" | "center" | "end" | "nearest";
 
+/**
+ * Controls how an out-of-view target element is scrolled into view before interacting with it.
+ * - `"smooth"` (or `true`): smoothly scroll ancestor containers when out of view (no-op when already visible).
+ * - `"instant"`: jump immediately into view without animation.
+ * - `false`: do not scroll the element into view.
+ */
+export type ScrollIntoViewMode = "smooth" | "instant" | boolean;
+
+/** Normalized `scrollIntoView` mode after applying recording/step defaults. */
+export type ResolvedScrollIntoViewMode = "smooth" | "instant" | false;
+
 /** Emulated `prefers-color-scheme` media feature value. */
 export type ColorScheme = "light" | "dark";
 
@@ -214,9 +225,10 @@ export interface PointTargetFields extends StepCommonFields {
   offsetY?: number;
   /**
    * Scroll the matched element into view before resolving its coordinates.
-   * @default true
+   * `"smooth"` (or `true`) smoothly scrolls out-of-view targets; `"instant"` jumps immediately; `false` disables scrolling.
+   * Inherits the recording's top-level `scrollIntoView` setting when omitted (default `"smooth"`).
    */
-  scrollIntoView?: boolean;
+  scrollIntoView?: ScrollIntoViewMode;
   /** Explicit viewport X coordinate (pixels or `"50%"`) when not targeting by `selector`. */
   x?: CoordinateValue;
   /** Explicit viewport Y coordinate (pixels or `"50%"`) when not targeting by `selector`. */
@@ -792,6 +804,11 @@ export interface ResizeStep extends StepCommonFields {
   selector: string;
   /** Optional CSS selector for an `<iframe>` containing `selector`. */
   frame?: string;
+  /**
+   * Scroll the matched element into view before resolving its coordinates.
+   * Inherits the recording's top-level `scrollIntoView` setting when omitted (default `"smooth"`).
+   */
+  scrollIntoView?: ScrollIntoViewMode;
   /** Target width in CSS pixels. */
   width?: number;
   /** Target height in CSS pixels. */
@@ -1025,6 +1042,11 @@ export interface RecordingConfig {
    * @default "auto"
    */
   axis?: ScrollAxis;
+  /**
+   * Default behavior for scrolling out-of-view target elements into view before interacting with them.
+   * @default "smooth"
+   */
+  scrollIntoView?: ScrollIntoViewMode;
   /** CSS selectors of elements to hide (`display: none !important`) before recording starts. */
   hide?: string[];
   /** CSS selector to wait for before starting the timeline. */

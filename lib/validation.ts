@@ -12,6 +12,8 @@ import type {
   PointerType,
   RecordingConfig,
   RecordingStep,
+  ResolvedScrollIntoViewMode,
+  ScrollIntoViewMode,
   ScrollLogicalPosition,
   StepAction,
 } from "./types.js";
@@ -32,8 +34,50 @@ export const SCROLL_LOGICAL_POSITIONS: readonly ScrollLogicalPosition[] = [
   "nearest",
 ] as const;
 
+export const SCROLL_INTO_VIEW_MODES = ["smooth", "instant"] as const;
+
 const SCROLL_LOGICAL_POSITION_SET = new Set<string>(SCROLL_LOGICAL_POSITIONS);
 const SCRIPT_INJECTION_TYPE_SET = new Set<string>(SCRIPT_INJECTION_TYPES);
+
+/**
+ * Returns true when `val` is a valid `scrollIntoView` option (`"smooth"`, `"instant"`, or boolean).
+ */
+export function isValidScrollIntoViewOption(val: unknown): val is ScrollIntoViewMode {
+  return typeof val === "boolean" || val === "smooth" || val === "instant";
+}
+
+function normalizeScrollIntoViewSingle(
+  val: ScrollIntoViewMode | undefined
+): ResolvedScrollIntoViewMode | undefined {
+  if (val === undefined) return undefined;
+  if (val === false) return false;
+  if (val === "instant") return "instant";
+  return "smooth";
+}
+
+/**
+ * Resolves the effective `scrollIntoView` mode for a step, falling back to the
+ * recording-level default and finally `"smooth"`.
+ */
+export function resolveScrollIntoViewMode(
+  stepValue: ScrollIntoViewMode | undefined,
+  configValue?: ScrollIntoViewMode
+): ResolvedScrollIntoViewMode {
+  const fromStep = normalizeScrollIntoViewSingle(stepValue);
+  if (fromStep !== undefined) return fromStep;
+  const fromConfig = normalizeScrollIntoViewSingle(configValue);
+  if (fromConfig !== undefined) return fromConfig;
+  return "smooth";
+}
+
+/**
+ * Computes a distance-scaled duration (300–650 ms) for smooth `scrollIntoView`.
+ * Returns `0` when the target is already in view (`distancePx <= 1`).
+ */
+export function computeSmoothScrollIntoViewDurationMs(distancePx: number): number {
+  if (!Number.isFinite(distancePx) || distancePx <= 1) return 0;
+  return Math.round(Math.max(300, Math.min(650, 260 + distancePx * 0.45)));
+}
 
 const ROOT_SCROLLER_ALIASES = new Set([
   "rootscroller",
@@ -548,6 +592,15 @@ export function validateRecordingConfig(
     }
   }
 
+  if (
+    config.scrollIntoView !== undefined &&
+    !isValidScrollIntoViewOption(config.scrollIntoView)
+  ) {
+    errors.push(
+      `${prefix}"scrollIntoView" must be "smooth", "instant", or a boolean.`
+    );
+  }
+
   if (config.cursor !== undefined && typeof config.cursor !== "boolean") {
     if (!config.cursor || typeof config.cursor !== "object" || Array.isArray(config.cursor)) {
       errors.push(`${prefix}"cursor" must be a boolean or an options object.`);
@@ -585,6 +638,14 @@ export function validateRecordingConfig(
       }
       if (step.easing !== undefined && !(String(step.easing) in EASINGS)) {
         errors.push(`${prefix}step[${i}] has unknown easing "${String(step.easing)}".`);
+      }
+      if (
+        step.scrollIntoView !== undefined &&
+        !isValidScrollIntoViewOption(step.scrollIntoView)
+      ) {
+        errors.push(
+          `${prefix}step[${i}].scrollIntoView must be "smooth", "instant", or a boolean.`
+        );
       }
 
       const canonical = canonicalizeAction(step.action as StepAction);
@@ -814,6 +875,10 @@ export function buildPortableRecordingObject(config: RecordingConfig): Recording
   if (normalizeScrollbarOption(config.scrollbar) === true) ordered.scrollbar = true;
   if (config.scroller?.trim()) ordered.scroller = config.scroller.trim();
   if (config.axis && config.axis !== "auto") ordered.axis = config.axis;
+  const resolvedConfigSiv = resolveScrollIntoViewMode(undefined, config.scrollIntoView);
+  if (resolvedConfigSiv !== "smooth") {
+    ordered.scrollIntoView = resolvedConfigSiv;
+  }
   if (config.hide && config.hide.length > 0) {
     ordered.hide = config.hide.map((s) => s.trim()).filter(Boolean);
   }
@@ -920,6 +985,15 @@ export function parseImportedRecordingJson(rawText: string): ParsedImportResult 
     cfg.scrollbar = true;
   } else {
     delete cfg.scrollbar;
+  }
+
+  if (cfg.scrollIntoView !== undefined) {
+    const resolvedConfigSiv = resolveScrollIntoViewMode(undefined, cfg.scrollIntoView);
+    if (resolvedConfigSiv === "smooth") {
+      delete cfg.scrollIntoView;
+    } else {
+      cfg.scrollIntoView = resolvedConfigSiv;
+    }
   }
 
   if (typeof cfg.style === "string" && !cfg.style.trim()) {

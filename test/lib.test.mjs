@@ -11,6 +11,7 @@ import {
   buildPortableRecordingObject,
   buildPreferenceNotificationCss,
   computePreferenceNotificationTiming,
+  computeSmoothScrollIntoViewDurationMs,
   convertSourceUrl,
   createDefaultStep,
   createOverlayScrollbarController,
@@ -41,6 +42,7 @@ import {
   isRemoteRecordingUrl,
   isRootScrollerTarget,
   isStepEnabled,
+  isValidScrollIntoViewOption,
   MAX_INJECTED_CODE_CHARS,
   normalizeEmulatedPreferences,
   normalizeHeadInjectionConfig,
@@ -60,6 +62,7 @@ import {
   parseCoordinate,
   parseImportedRecordingJson,
   parseScrollTarget,
+  resolveScrollIntoViewMode,
   ROOT_SCROLLER_TARGET,
   suggestExportFilename,
   summarizeStep,
@@ -1578,5 +1581,84 @@ describe("democorder-lib scroll & coordinate helpers", () => {
     });
     assert.equal(badEasing.valid, false);
     assert.match(badEasing.errors[0], /unknown easing/i);
+  });
+
+  it("resolves, validates, normalizes, and serializes smooth/instant/disabled scrollIntoView options", () => {
+    assert.equal(isValidScrollIntoViewOption("smooth"), true);
+    assert.equal(isValidScrollIntoViewOption("instant"), true);
+    assert.equal(isValidScrollIntoViewOption(true), true);
+    assert.equal(isValidScrollIntoViewOption(false), true);
+    assert.equal(isValidScrollIntoViewOption("auto"), false);
+    assert.equal(isValidScrollIntoViewOption(123), false);
+
+    // Default is "smooth"
+    assert.equal(resolveScrollIntoViewMode(undefined, undefined), "smooth");
+    assert.equal(resolveScrollIntoViewMode(true, undefined), "smooth");
+    assert.equal(resolveScrollIntoViewMode("smooth", undefined), "smooth");
+    assert.equal(resolveScrollIntoViewMode(undefined, "instant"), "instant");
+    assert.equal(resolveScrollIntoViewMode(undefined, false), false);
+    // Step overrides config default
+    assert.equal(resolveScrollIntoViewMode("smooth", "instant"), "smooth");
+    assert.equal(resolveScrollIntoViewMode(true, false), "smooth");
+    assert.equal(resolveScrollIntoViewMode("instant", "smooth"), "instant");
+    assert.equal(resolveScrollIntoViewMode(false, "smooth"), false);
+
+    // Distance-scaled smooth duration
+    assert.equal(computeSmoothScrollIntoViewDurationMs(0), 0);
+    assert.equal(computeSmoothScrollIntoViewDurationMs(1), 0);
+    assert.equal(computeSmoothScrollIntoViewDurationMs(50), 300);
+    assert.ok(computeSmoothScrollIntoViewDurationMs(400) > 300 && computeSmoothScrollIntoViewDurationMs(400) < 650);
+    assert.equal(computeSmoothScrollIntoViewDurationMs(2000), 650);
+
+    // Validation accepts valid values and rejects invalid ones
+    const validCfg = {
+      url: "https://example.com/",
+      scrollIntoView: "instant",
+      steps: [
+        { action: "click", selector: "#a", scrollIntoView: "smooth" },
+        { action: "changeInput", selector: "#b", value: 0.5, scrollIntoView: false },
+        { action: "click", selector: "#c", scrollIntoView: true },
+      ],
+    };
+    const validRes = validateRecordingConfig(validCfg);
+    assert.equal(validRes.valid, true);
+
+    const portable = buildPortableRecordingObject(validCfg);
+    assert.equal(portable.scrollIntoView, "instant");
+    assert.equal(portable.steps[0].scrollIntoView, "smooth");
+    assert.equal(portable.steps[1].scrollIntoView, false);
+
+    // Default top-level "smooth" / true is omitted in portable output and normalized on import
+    const smoothPortable = buildPortableRecordingObject({
+      url: "https://example.com/",
+      scrollIntoView: "smooth",
+      steps: [{ action: "wait", duration: 100 }],
+    });
+    assert.equal("scrollIntoView" in smoothPortable, false);
+
+    const imported = parseImportedRecordingJson(
+      JSON.stringify({
+        url: "https://example.com/",
+        scrollIntoView: true,
+        steps: [{ action: "click", selector: "#a", scrollIntoView: "instant" }],
+      })
+    );
+    assert.equal("scrollIntoView" in imported.config, false);
+    assert.equal(imported.config.steps[0].scrollIntoView, "instant");
+
+    const badTop = validateRecordingConfig({
+      url: "https://example.com/",
+      scrollIntoView: "auto",
+      steps: [{ action: "wait", duration: 100 }],
+    });
+    assert.equal(badTop.valid, false);
+    assert.match(badTop.errors[0], /scrollIntoView/i);
+
+    const badStep = validateRecordingConfig({
+      url: "https://example.com/",
+      steps: [{ action: "click", selector: "#a", scrollIntoView: "fast" }],
+    });
+    assert.equal(badStep.valid, false);
+    assert.match(badStep.errors[0], /scrollIntoView/i);
   });
 });
